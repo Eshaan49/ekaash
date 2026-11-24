@@ -714,6 +714,39 @@ _health_monitor: SystemHealthMonitor | None = None
 _WHISPER_MODEL = None
 _ELEVENLABS_CLIENT = None
 
+# ------------------------------------------------------------------------------
+# Voice-turn timing instrumentation (print only — no behavior change)
+# ------------------------------------------------------------------------------
+# Per-thread so the health monitor's background TTS can't overwrite the
+# audio-start timestamp of the main voice turn.
+_tts_timing = threading.local()
+
+
+def _mark_audio_start():
+    """Records the perf_counter() time at which audio playback began (this thread)."""
+    _tts_timing.audio_start = time.perf_counter()
+
+
+def _pop_audio_start():
+    """Returns and clears this thread's last audio-start timestamp (or None)."""
+    t = getattr(_tts_timing, "audio_start", None)
+    _tts_timing.audio_start = None
+    return t
+
+
+def _print_turn_timing(t_rec_stop: float, stt_s: float, timing: dict):
+    """Prints a one-line latency summary for a completed voice turn."""
+    llm_s = timing.get("llm", 0.0)
+    reply_ready = timing.get("reply_ready")
+    audio_start = timing.get("audio_start")
+    if reply_ready is not None and audio_start is not None:
+        speech_str = f"{audio_start - reply_ready:.1f}s"
+        total_str = f"{audio_start - t_rec_stop:.1f}s"
+    else:
+        speech_str = "n/a"
+        total_str = "n/a"
+    print(f"[Timing] STT {stt_s:.1f}s | LLM {llm_s:.1f}s | Speech-start {speech_str} | Total {total_str}")
+
 PREMADE_VOICES = {
     # Popular Female Voices
     "sarah": "EXAVITQu4vr4xnSDxMaL",
@@ -819,6 +852,7 @@ def speak_text_pyttsx3(text: str):
             engine.setProperty("voice", female_voice)
 
         engine.say(text)
+        _mark_audio_start()  # [Timing] closest point to playback start for SAPI5
         engine.runAndWait()
     except Exception as e:
         print(f"[pyttsx3 Voice Output Error]: {e}")
@@ -856,6 +890,7 @@ def speak_text_elevenlabs(text: str) -> bool:
         audio_buffer = io.BytesIO(audio_bytes)
         pygame.mixer.music.load(audio_buffer)
         pygame.mixer.music.play()
+        _mark_audio_start()  # [Timing] audio playback has started
         clock = pygame.time.Clock()
         while pygame.mixer.music.get_busy():
             clock.tick(10)
@@ -1019,8 +1054,8 @@ def record_audio_until_silence(
     return audio
 
 
-def transcribe_voice(audio_np) -> str:
-    """Transcribes float32 numpy audio buffer using faster-whisper (CTranslate2)."""
+def load_whisper_model():
+    """Loads the global faster-whisper model once (called at startup)."""
     global _WHISPER_MODEL
     if _FasterWhisperModel is None:
         raise RuntimeError("faster-whisper package is required. Run: pip install faster-whisper")
@@ -1028,6 +1063,13 @@ def transcribe_voice(audio_np) -> str:
     if _WHISPER_MODEL is None:
         print("[Whisper STT] Loading faster-whisper model ('small', int8 CPU)...")
         _WHISPER_MODEL = _FasterWhisperModel("small", device="cpu", compute_type="int8")
+    return _WHISPER_MODEL
+
+
+def transcribe_voice(audio_np) -> str:
+    """Transcribes float32 numpy audio buffer using faster-whisper (CTranslate2)."""
+    # Normally already loaded at startup; this is a safety fallback.
+    load_whisper_model()
 
     print("[Whisper STT] Transcribing audio...")
     t0 = time.monotonic()
@@ -1037,7 +1079,8 @@ def transcribe_voice(audio_np) -> str:
         audio_np,
         initial_prompt="Ekaash, Hey Ekaash, my personal assistant Ekaash.",
         language="en",
-        beam_size=5,
+        beam_size=1,
+        vad_filter=True,
     )
     text = " ".join(seg.text for seg in segments).strip()
 
@@ -1333,8 +1376,18 @@ def _slim_messages(messages: list, tool_result_max_chars: int = 500) -> list:
     return slimmed
 
 
-def process_user_query(client, model_name: str, messages: list, user_input: str, input_mode: str = "text"):
-    """Processes user input through Groq API, tool execution, memory logging, and TTS response."""
+def process_user_query(client, model_name: str, messages: list, user_input: str, input_mode: str = "text",
+                       timing: dict | None = None):
+    """Processes user input through Groq API, tool execution, memory logging, and TTS response.
+
+    If *timing* is a dict, it is filled with instrumentation values (print-only use):
+      llm         — total seconds spent in Groq API calls this turn
+      reply_ready — perf_counter() when the first spoken reply's text arrived
+      audio_start — perf_counter() when that reply's audio began playing (or None)
+    """
+    if timing is not None:
+        timing["llm"] = 0.0
+        _pop_audio_start()  # discard any stale timestamp from earlier speech
     set_state("thinking")
 
     # Check if user asked to remember a fact
@@ -1357,12 +1410,16 @@ def process_user_query(client, model_name: str, messages: list, user_input: str,
         messages[1:] = messages[-MAX_CONTEXT_MESSAGES:]
         print(f"[Context] ♻️  Trimmed {dropped} old message(s) to stay within token limits.")
 
+    _t_llm = time.perf_counter()
     response = client.chat.completions.create(
         model=model_name,
         messages=_slim_messages(messages),
         tools=TOOLS,
         tool_choice="auto"
     )
+    _t_resp = time.perf_counter()
+    if timing is not None:
+        timing["llm"] += _t_resp - _t_llm
 
     response_message = response.choices[0].message
     messages.append(response_message)
@@ -1375,7 +1432,12 @@ def process_user_query(client, model_name: str, messages: list, user_input: str,
             "content":     response_message.content,
             "is_follow_up": False,
         })
-        speak_text(response_message.content)
+        if timing is not None and "reply_ready" not in timing:
+            timing["reply_ready"] = _t_resp
+            speak_text(response_message.content)
+            timing["audio_start"] = _pop_audio_start()
+        else:
+            speak_text(response_message.content)
 
     tool_calls = response_message.tool_calls
     if tool_calls:
@@ -1441,11 +1503,15 @@ def process_user_query(client, model_name: str, messages: list, user_input: str,
                 "content": result,
             })
 
+        _t_llm = time.perf_counter()
         follow_up_response = client.chat.completions.create(
             model=model_name,
             messages=_slim_messages(messages),
             tools=TOOLS
         )
+        _t_resp = time.perf_counter()
+        if timing is not None:
+            timing["llm"] += _t_resp - _t_llm
 
         follow_up_message = follow_up_response.choices[0].message
         messages.append(follow_up_message)
@@ -1458,7 +1524,12 @@ def process_user_query(client, model_name: str, messages: list, user_input: str,
                 "content":      follow_up_message.content,
                 "is_follow_up": True,
             })
-            speak_text(follow_up_message.content)
+            if timing is not None and "reply_ready" not in timing:
+                timing["reply_ready"] = _t_resp
+                speak_text(follow_up_message.content)
+                timing["audio_start"] = _pop_audio_start()
+            else:
+                speak_text(follow_up_message.content)
 
 
 SESSION_EXIT_PHRASES = {
@@ -1499,7 +1570,9 @@ def _run_conversation_session(client, model_name: str, messages: list):
                 max_duration=15.0,
                 min_duration=0.5,
             )
+            _t_rec_stop = time.perf_counter()
             user_input = transcribe_voice(audio_buffer)
+            _stt_s = time.perf_counter() - _t_rec_stop
 
             if not user_input or not user_input.strip():
                 consecutive_empty += 1
@@ -1520,7 +1593,9 @@ def _run_conversation_session(client, model_name: str, messages: list):
                 break
 
             print(f"\nYou (Voice Transcribed) > {user_input}")
-            process_user_query(client, model_name, messages, user_input, input_mode="voice")
+            _timing = {}
+            process_user_query(client, model_name, messages, user_input, input_mode="voice", timing=_timing)
+            _print_turn_timing(_t_rec_stop, _stt_s, _timing)
             print()
 
         except Exception as e:
@@ -1610,10 +1685,14 @@ def run_wake_word_mode(client, model_name: str, messages: list):
                         set_state("listening")
                         # Record + process the FIRST command
                         audio_buffer = record_audio_until_silence()
+                        _t_rec_stop = time.perf_counter()
                         user_input = transcribe_voice(audio_buffer)
+                        _stt_s = time.perf_counter() - _t_rec_stop
                         if user_input:
                             print(f"\nYou (Voice Transcribed) > {user_input}")
-                            process_user_query(client, model_name, messages, user_input, input_mode="voice")
+                            _timing = {}
+                            process_user_query(client, model_name, messages, user_input, input_mode="voice", timing=_timing)
+                            _print_turn_timing(_t_rec_stop, _stt_s, _timing)
 
                             # Enter multi-turn conversation session
                             _run_conversation_session(client, model_name, messages)
@@ -1680,6 +1759,14 @@ def run_ekaash():
     history_count = len(recent_history)
     print(f"[Memory Engine] 🧠 Persistent memory loaded ({facts_count} facts, {history_count} recent messages).")
 
+    # Pre-load the speech-to-text model so the first voice turn isn't slowed by model loading.
+    # A failure here is non-fatal: text mode still works, and voice reports the error per turn.
+    try:
+        load_whisper_model()
+        print("[Whisper STT] ✔ Model ready.")
+    except Exception as e:
+        print(f"[Whisper STT] ⚠️  Could not pre-load model: {e}")
+
     # Start proactive system health monitor (daemon thread)
     _health_monitor = SystemHealthMonitor()
     _health_monitor.start()
@@ -1722,13 +1809,17 @@ def run_ekaash():
                 continue
 
             user_input = ""
+            _t_rec_stop = None
+            _stt_s = 0.0
 
             if raw_input.lower() in ("v", "voice", ""):
                 # Push-to-Talk Voice Mode
                 try:
                     set_state("listening")
                     audio_buffer = record_audio_buffer(duration=5)
+                    _t_rec_stop = time.perf_counter()
                     user_input = transcribe_voice(audio_buffer)
+                    _stt_s = time.perf_counter() - _t_rec_stop
                     print(f"\nYou (Voice Transcribed) > {user_input}")
                 except Exception as e:
                     print(f"\n[Voice STT Error]: {e}\n")
@@ -1742,7 +1833,12 @@ def run_ekaash():
                 print("\n[Notice]: No speech detected or input was empty.\n")
                 continue
 
-            process_user_query(client, model_name, messages, user_input, input_mode=_input_mode)
+            if _input_mode == "voice":
+                _timing = {}
+                process_user_query(client, model_name, messages, user_input, input_mode=_input_mode, timing=_timing)
+                _print_turn_timing(_t_rec_stop, _stt_s, _timing)
+            else:
+                process_user_query(client, model_name, messages, user_input, input_mode=_input_mode)
             print()
 
         except KeyboardInterrupt:
