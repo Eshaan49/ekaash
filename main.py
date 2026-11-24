@@ -1,0 +1,1759 @@
+import io
+import os
+import sys
+import json
+import fnmatch
+import shutil
+import subprocess
+import sqlite3
+import re
+import threading
+import time
+from datetime import datetime, timedelta
+import psutil
+
+try:
+    # pyrefly: ignore [missing-import]
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+
+try:
+    # pyrefly: ignore [missing-import]
+    from PIL import ImageGrab
+except ImportError:
+    ImageGrab = None
+
+try:
+    # pyrefly: ignore [missing-import]
+    from elevenlabs.client import ElevenLabs
+except ImportError:
+    try:
+        # pyrefly: ignore [missing-import]
+        from elevenlabs import ElevenLabs
+    except ImportError:
+        ElevenLabs = None
+
+try:
+    # pyrefly: ignore [missing-import]
+    import pygame
+except ImportError:
+    pygame = None
+
+try:
+    # pyrefly: ignore [missing-import]
+    import pyttsx3
+except ImportError:
+    pyttsx3 = None
+
+try:
+    # pyrefly: ignore [missing-import]
+    from faster_whisper import WhisperModel as _FasterWhisperModel
+except ImportError:
+    _FasterWhisperModel = None
+
+try:
+    # pyrefly: ignore [missing-import]
+    import sounddevice as sd
+    import scipy.io.wavfile as wavfile
+except ImportError:
+    sd = None
+    wavfile = None
+
+try:
+    # pyrefly: ignore [missing-import]
+    import openwakeword
+    # pyrefly: ignore [missing-import]
+    from openwakeword.model import Model
+except ImportError:
+    openwakeword = None
+    Model = None
+
+try:
+    # pyrefly: ignore [missing-import]
+    from tavily import TavilyClient
+except ImportError:
+    TavilyClient = None
+
+from groq import Groq
+
+import event_bus  # Ekaash UI Event Layer (Phase 1) — emits to events.jsonl
+
+# ==============================================================================
+# Tool Schemas (Groq / OpenAI Format)
+# ==============================================================================
+
+TOOLS = [
+    # Tier 1 Tools (Autonomous)
+    {
+        "type": "function",
+        "function": {
+            "name": "open_app",
+            "description": "Opens a Windows application by name (e.g. 'notepad', 'calc', 'mspaint', 'explorer', 'cmd', 'chrome').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string",
+                        "description": "The executable or application name to launch."
+                    }
+                },
+                "required": ["app_name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "take_screenshot",
+            "description": "Captures the current screen and saves it to a 'screenshots' folder with a timestamped filename.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "Lists the files and folders inside a given directory path.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "directory": {
+                        "type": "string",
+                        "description": "The directory path to list (e.g. '.' or 'C:\\Users\\...')."
+                    }
+                },
+                "required": ["directory"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_files",
+            "description": "Searches for files matching a query/pattern inside a directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search pattern or filename keyword to match."
+                    },
+                    "directory": {
+                        "type": "string",
+                        "description": "The root directory path to start searching in."
+                    }
+                },
+                "required": ["query", "directory"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Reads and returns the contents of a text file (limited to files under 1MB).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "File path to read."
+                    }
+                },
+                "required": ["path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_system_info",
+            "description": "Returns current system status including CPU usage %, RAM %, disk space, and battery level.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_memory",
+            "description": "Searches persistent memory (stored facts and past conversation history) for a keyword, topic, or question.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The search query or keyword to look up in past conversations and saved facts."
+                    }
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_web",
+            "description": "Searches the web for real-time information using a query. Returns a formatted summary of the most relevant results including titles, URLs, and content snippets. Use this when the user asks about current events, recent news, or anything that requires up-to-date information from the internet. IMPORTANT: When presenting results to the user, you MUST cite ONLY the exact URLs and source titles returned by this tool. Never fabricate or hallucinate any URLs or source names.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "The search query to look up on the web."
+                    }
+                },
+                "required": ["query"]
+            }
+        }
+    },
+    # Tier 2 Tools (Requires Confirmation)
+    {
+        "type": "function",
+        "function": {
+            "name": "close_app",
+            "description": "Closes or terminates a running Windows process/application by name.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string",
+                        "description": "Process name to terminate (e.g. 'notepad', 'calc', 'chrome')."
+                    }
+                },
+                "required": ["app_name"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_file",
+            "description": "Moves or renames a file from source path to destination path.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source": {
+                        "type": "string",
+                        "description": "Current file path."
+                    },
+                    "destination": {
+                        "type": "string",
+                        "description": "New target path or filename."
+                    }
+                },
+                "required": ["source", "destination"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "delete_file",
+            "description": "Deletes a file permanently from disk.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path of the file to delete."
+                    }
+                },
+                "required": ["path"]
+            }
+        }
+    }
+]
+
+TIER_2_TOOLS = {"close_app", "move_file", "delete_file"}
+
+# ==============================================================================
+# Persistent Memory Engine (SQLite)
+# ==============================================================================
+
+MEMORY_DB_PATH = os.path.join(os.getcwd(), "memory.db")
+STATUS_JSON_PATH = os.path.join(os.getcwd(), "status.json")
+
+_current_state = None
+
+
+def set_state(state: str):
+    """Writes Ekaash's current state to status.json for UI overlay consumption.
+    Only writes when the state actually changes to avoid unnecessary I/O."""
+    global _current_state
+    if state == _current_state:
+        return
+    previous_state = _current_state
+    _current_state = state
+    try:
+        payload = json.dumps({"state": state, "timestamp": datetime.now().isoformat()}, indent=2)
+        # Atomic write: write to temp file then rename, so the UI never reads a partial file
+        tmp_path = STATUS_JSON_PATH + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp_path, STATUS_JSON_PATH)
+    except Exception:
+        pass  # Status reporting should never crash the assistant
+    # [Event Layer] Emit agent_state transition (after status.json is written)
+    event_bus.emit("agent_state", {"state": state, "previous_state": previous_state})
+
+
+def init_memory_db():
+    """Initializes SQLite persistent memory database and tables."""
+    try:
+        conn = sqlite3.connect(MEMORY_DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS facts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                fact TEXT NOT NULL UNIQUE
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                alert_type TEXT NOT NULL,
+                message TEXT NOT NULL,
+                metric_value REAL
+            )
+        """)
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[Memory DB Init Error]: {e}")
+
+
+def save_message(role: str, content: str):
+    """Saves a conversation turn (user or assistant) to SQLite memory."""
+    if not content:
+        return
+    try:
+        conn = sqlite3.connect(MEMORY_DB_PATH)
+        cursor = conn.cursor()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute(
+            "INSERT INTO conversations (timestamp, role, content) VALUES (?, ?, ?)",
+            (now_str, role, content.strip())
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[Memory DB Save Error]: {e}")
+
+
+def get_recent_conversations(limit: int = 30) -> list:
+    """Retrieves the most recent exchanges from SQLite memory in chronological order."""
+    try:
+        conn = sqlite3.connect(MEMORY_DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT role, content FROM (SELECT id, role, content FROM conversations ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+            (limit,)
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return [{"role": r[0], "content": r[1]} for r in rows]
+    except Exception as e:
+        print(f"[Memory DB Retrieval Error]: {e}")
+        return []
+
+
+def save_fact(fact: str) -> bool:
+    """Stores a persistent fact or preference about the user into the facts table."""
+    fact_clean = fact.strip()
+    if not fact_clean:
+        return False
+    try:
+        conn = sqlite3.connect(MEMORY_DB_PATH)
+        cursor = conn.cursor()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute(
+            "INSERT OR REPLACE INTO facts (timestamp, fact) VALUES (?, ?)",
+            (now_str, fact_clean)
+        )
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as e:
+        print(f"[Memory DB Fact Error]: {e}")
+        return False
+
+
+def get_all_facts() -> list:
+    """Fetches all remembered facts from the facts table."""
+    try:
+        conn = sqlite3.connect(MEMORY_DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute("SELECT fact FROM facts ORDER BY id ASC")
+        rows = cursor.fetchall()
+        conn.close()
+        return [r[0] for r in rows]
+    except Exception as e:
+        print(f"[Memory DB Facts Error]: {e}")
+        return []
+
+
+def extract_and_save_fact(user_input: str):
+    """Detects 'remember that / remember my / remember:' phrases and stores the fact."""
+    pattern = re.compile(
+        r'^(?:please\s+)?remember\s+(?:that\s+|my\s+|to\s+|i\s+|me\s+|:\s*)(.+)$',
+        re.IGNORECASE
+    )
+    match = pattern.search(user_input.strip())
+    if match:
+        raw_fact = match.group(1).strip()
+        lower_input = user_input.lower().strip()
+        if lower_input.startswith("remember my "):
+            full_fact = f"User's {raw_fact}"
+        elif lower_input.startswith("remember that i "):
+            full_fact = f"User {raw_fact}"
+        else:
+            full_fact = raw_fact
+        save_fact(full_fact)
+        # [Event Layer] Emit memory_saved
+        event_bus.emit("memory_saved", {"fact": full_fact, "source": "user_statement"})
+        return full_fact
+    return None
+
+
+def recall_memory(query: str) -> str:
+    """Searches stored facts and past conversation history for a given query."""
+    if not query or not query.strip():
+        return "Please provide a query keyword or topic to search past memory."
+
+    q = f"%{query.strip()}%"
+    results = []
+
+    try:
+        conn = sqlite3.connect(MEMORY_DB_PATH)
+        cursor = conn.cursor()
+
+        # 1. Search persistent facts
+        cursor.execute("SELECT fact, timestamp FROM facts WHERE fact LIKE ? ORDER BY id DESC LIMIT 5", (q,))
+        matching_facts = cursor.fetchall()
+        if matching_facts:
+            results.append("=== Matched Persistent Facts ===")
+            for f, t in matching_facts:
+                results.append(f"• [{t}] {f}")
+
+        # 2. Search past conversations
+        cursor.execute(
+            "SELECT timestamp, role, content FROM conversations WHERE content LIKE ? ORDER BY id DESC LIMIT 5",
+            (q,)
+        )
+        matching_convos = cursor.fetchall()
+        if matching_convos:
+            if results:
+                results.append("")
+            results.append("=== Matched Past Conversations ===")
+            for t, role, content in matching_convos:
+                speaker = "User" if role == "user" else "Ekaash"
+                results.append(f"• [{t}] {speaker}: {content}")
+
+        conn.close()
+
+        if not results:
+            return f"No memories or past conversations found matching '{query}'."
+
+        return "\n".join(results)
+    except Exception as e:
+        return f"Error querying memory database: {e}"
+
+
+def build_system_prompt() -> dict:
+    """Constructs the system prompt including persistent user facts."""
+    base_prompt = (
+        "You are Ekaash, a helpful, friendly, and intelligent personal AI assistant built by Eshaan. "
+        "Your name is Ekaash. You are NOT ChatGPT, GPT, or any other AI system. "
+        "Always identify yourself as Ekaash when asked about your identity or name. "
+        "Never claim to be built by OpenAI or be ChatGPT. "
+        "Keep your responses concise, natural, clear, and helpful.\n\n"
+        "[CRITICAL: Web Search Citation Rules]\n"
+        "When you use the search_web tool, you MUST follow these rules strictly:\n"
+        "1. ONLY cite URLs and source names that appear in the search_web tool results. "
+        "Never invent, guess, or hallucinate any URL or source name.\n"
+        "2. Always attribute information to the specific source from the search results "
+        "(e.g., 'According to Reuters (https://www.reuters.com/...)').\n"
+        "3. If the search results do not contain enough information to answer, say so honestly. "
+        "Do NOT fill in gaps with made-up data or URLs.\n"
+        "4. Include the actual URLs from the results so the user can verify the information."
+    )
+    facts = get_all_facts()
+    if facts:
+        facts_str = "\n".join(f"- {f}" for f in facts)
+        base_prompt += f"\n\n[Persistent User Facts & Memory]:\nYou know and remember the following persistent facts about the user across all sessions:\n{facts_str}"
+
+    return {"role": "system", "content": base_prompt}
+
+
+# ==============================================================================
+# Proactive System Health Monitor (Background Thread)
+# ==============================================================================
+
+# Thresholds
+MONITOR_INTERVAL_SECONDS = 30
+BATTERY_LOW_THRESHOLD = 20       # Alert if battery < 20%
+CPU_HIGH_THRESHOLD = 80          # Alert if CPU > 80%
+RAM_HIGH_THRESHOLD = 85          # Alert if RAM > 85%
+DISK_LOW_FREE_THRESHOLD = 10     # Alert if free disk < 10%
+ALERT_COOLDOWN_MINUTES = 5       # Skip repeat alerts within 5 minutes
+
+# Maximum number of non-system messages to keep in the active context window.
+# Prevents 413 'Request too large' errors on Groq's free tier (8 000 TPM).
+# The system prompt (messages[0]) is always preserved.
+# Persistent memory (SQLite) is unaffected — this only trims the in-memory list.
+MAX_CONTEXT_MESSAGES = 4         # ~2 full exchanges; keeps token budget safe on Groq free tier
+
+
+def save_alert(alert_type: str, message: str, metric_value: float):
+    """Logs a system health alert to the alerts table in memory.db."""
+    try:
+        conn = sqlite3.connect(MEMORY_DB_PATH)
+        cursor = conn.cursor()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute(
+            "INSERT INTO alerts (timestamp, alert_type, message, metric_value) VALUES (?, ?, ?, ?)",
+            (now_str, alert_type, message, metric_value)
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[Alert DB Error]: {e}")
+
+
+def was_alert_recent(alert_type: str, cooldown_minutes: int = ALERT_COOLDOWN_MINUTES) -> bool:
+    """Returns True if the same alert_type was already logged within the cooldown window."""
+    try:
+        conn = sqlite3.connect(MEMORY_DB_PATH)
+        cursor = conn.cursor()
+        cutoff = (datetime.now() - timedelta(minutes=cooldown_minutes)).strftime("%Y-%m-%d %H:%M:%S")
+        cursor.execute(
+            "SELECT COUNT(*) FROM alerts WHERE alert_type = ? AND timestamp > ?",
+            (alert_type, cutoff)
+        )
+        count = cursor.fetchone()[0]
+        conn.close()
+        return count > 0
+    except Exception as e:
+        print(f"[Alert DB Check Error]: {e}")
+        return False
+
+
+def get_recent_alerts(limit: int = 10) -> list:
+    """Fetches the most recent system health alerts."""
+    try:
+        conn = sqlite3.connect(MEMORY_DB_PATH)
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT timestamp, alert_type, message, metric_value FROM alerts ORDER BY id DESC LIMIT ?",
+            (limit,)
+        )
+        rows = cursor.fetchall()
+        conn.close()
+        return rows
+    except Exception as e:
+        print(f"[Alert DB Retrieval Error]: {e}")
+        return []
+
+
+class SystemHealthMonitor(threading.Thread):
+    """Background daemon thread that proactively monitors system health.
+
+    Checks battery, CPU, RAM, and disk space every 30 seconds.
+    Speaks up with natural warnings and logs alerts to memory.db
+    when thresholds are breached (with a 5-minute cooldown per alert type).
+    """
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.name = "SystemHealthMonitor"
+        self._paused = threading.Event()
+        self._paused.set()  # Start in running (unpaused) state
+        self._stop_event = threading.Event()
+
+    def pause(self):
+        """Pauses the monitoring loop."""
+        self._paused.clear()
+
+    def resume(self):
+        """Resumes the monitoring loop."""
+        self._paused.set()
+
+    @property
+    def is_paused(self) -> bool:
+        return not self._paused.is_set()
+
+    def stop(self):
+        """Signals the thread to stop gracefully."""
+        self._stop_event.set()
+        self._paused.set()  # Unblock if paused so thread can exit
+
+    def _fire_alert(self, alert_type: str, message: str, metric_value: float):
+        """Handles a single alert: cooldown check, DB log, terminal print, and TTS."""
+        if was_alert_recent(alert_type):
+            return  # Already warned recently — don't spam
+
+        save_alert(alert_type, message, metric_value)
+        print(f"\n[🚨 Proactive Alert] {message}")
+        # [Event Layer] Emit system_alert
+        event_bus.emit("system_alert", {
+            "alert_type":   alert_type,
+            "message":      message,
+            "metric_value": metric_value,
+        })
+
+        # Run TTS in a fire-and-forget daemon thread so it never blocks the monitor.
+        # speak_text() can take 5+ seconds (ElevenLabs API + pygame playback).
+        def _speak_async():
+            try:
+                speak_text(message)
+            except Exception:
+                pass  # TTS failure should never crash anything
+        tts_thread = threading.Thread(target=_speak_async, daemon=True)
+        tts_thread.start()
+
+    def _check_health(self):
+        """Runs one cycle of health checks against all thresholds."""
+        try:
+            # --- Battery ---
+            if self._stop_event.is_set():
+                return
+            battery = psutil.sensors_battery()
+            if battery and not battery.power_plugged:
+                pct = battery.percent
+                if pct < BATTERY_LOW_THRESHOLD:
+                    self._fire_alert(
+                        "battery_low",
+                        f"Heads up, your battery's running low at {pct}%. You might want to plug in soon.",
+                        pct
+                    )
+
+            # --- CPU ---
+            if self._stop_event.is_set():
+                return
+            cpu = psutil.cpu_percent(interval=0.5)
+            if cpu > CPU_HIGH_THRESHOLD:
+                self._fire_alert(
+                    "cpu_high",
+                    f"Your CPU usage is spiking at {cpu}%. Something might be hogging resources — want me to check what's running?",
+                    cpu
+                )
+
+            # --- RAM ---
+            if self._stop_event.is_set():
+                return
+            mem = psutil.virtual_memory()
+            if mem.percent > RAM_HIGH_THRESHOLD:
+                used_gb = mem.used / (1024 ** 3)
+                total_gb = mem.total / (1024 ** 3)
+                self._fire_alert(
+                    "ram_high",
+                    f"RAM usage is at {mem.percent}% — {used_gb:.1f}GB out of {total_gb:.1f}GB. You might want to close some apps.",
+                    mem.percent
+                )
+
+            # --- Disk ---
+            if self._stop_event.is_set():
+                return
+            disk = psutil.disk_usage("C:\\" if os.name == "nt" else "/")
+            free_pct = 100 - disk.percent
+            if free_pct < DISK_LOW_FREE_THRESHOLD:
+                free_gb = disk.free / (1024 ** 3)
+                self._fire_alert(
+                    "disk_low",
+                    f"Disk space is getting tight — only {free_gb:.1f}GB free ({free_pct:.0f}% remaining). Consider clearing some files.",
+                    free_pct
+                )
+
+        except Exception as e:
+            print(f"[Health Monitor Error]: {e}")
+
+    def run(self):
+        """Main loop: check health every MONITOR_INTERVAL_SECONDS while not paused."""
+        while not self._stop_event.is_set():
+            # Block here while paused (without burning CPU)
+            self._paused.wait()
+            if self._stop_event.is_set():
+                break
+            self._check_health()
+            # Sleep in small increments so we can respond to stop quickly
+            for _ in range(MONITOR_INTERVAL_SECONDS):
+                if self._stop_event.is_set():
+                    break
+                time.sleep(1)
+
+
+# Global monitor instance (created in run_ekaash)
+_health_monitor: SystemHealthMonitor | None = None
+
+
+# ==============================================================================
+# Voice & Audio Helpers (STT / ElevenLabs TTS / pyttsx3 Fallback)
+# ==============================================================================
+
+_WHISPER_MODEL = None
+_ELEVENLABS_CLIENT = None
+
+PREMADE_VOICES = {
+    # Popular Female Voices
+    "sarah": "EXAVITQu4vr4xnSDxMaL",
+    "alice": "Xb7hH8MSUJpSbSDYk0k2",
+    "jessica": "cgSgspJ2msm6clMCkdW9",
+    "lily": "pFZP5JQG7iQjIQuC4Bku",
+    "laura": "FGY2WhTYpPnrIDTdsKH5",
+    "charlotte": "XB0fDUnXU5powFXDhCwa",
+    "matilda": "XrExE9yKIg1WjnnlVkGX",
+    "rachel": "21m00Tcm4TlvDq8ikWAM",
+    "domi": "AZnzlk1XvdvUeBnXmlld",
+    "bella": "EXAVITQu4vr4xnSDxMaL",
+    "elli": "MF3mGyEYCl7XYWbV9V6O",
+    
+    # Popular Male Voices
+    "adam": "pNInz6obpgDQGcFmaJgB",
+    "brian": "nPczCjzI2devNBz1zQrb",
+    "george": "JBFqnCBsd6RMkjVDRZzb",
+    "callum": "N2lVS1w4EtoT3dr4eOWO",
+    "charlie": "IKne3meq5aSn9X80TONx",
+    "chris": "iP95p4xoKVk53GoZ742B",
+    "daniel": "onwK4e9ZLuTAKqWW03F9",
+    "eric": "cjVigY5qzO86Huf0OWal",
+    "liam": "TX3LPaxmHKxFdv7VOQHJ",
+    "will": "bIHbv24MWmeRgasZH58o",
+    "antoni": "ErXwobaYiN019PkySvjV",
+    "josh": "TxGEqnHWrfWFTfGW9XjX",
+    "arnold": "VR6AewLTigWG4xSOukaG",
+    "sam": "yoZ06aMxZJJ28mfd3POQ",
+}
+
+_VOICE_MAP_CACHE = None
+
+
+def resolve_voice_id(client, voice_query: str) -> str:
+    """Resolves a voice name or ID to an ElevenLabs voice ID."""
+    global _VOICE_MAP_CACHE
+    if not voice_query:
+        return "EXAVITQu4vr4xnSDxMaL"  # Default: Sarah (clear, expressive female)
+
+    query_clean = voice_query.strip()
+    query_lower = query_clean.lower()
+
+    # Check hardcoded lookup table first
+    if query_lower in PREMADE_VOICES:
+        return PREMADE_VOICES[query_lower]
+
+    # If it's already an ElevenLabs ID string (20+ chars)
+    if len(query_clean) >= 20 and " " not in query_clean:
+        return query_clean
+
+    # Try querying the user's ElevenLabs account voice list dynamically
+    if client is not None:
+        try:
+            if _VOICE_MAP_CACHE is None:
+                response = client.voices.get_all()
+                _VOICE_MAP_CACHE = {v.name.lower(): v.voice_id for v in response.voices}
+
+            if query_lower in _VOICE_MAP_CACHE:
+                return _VOICE_MAP_CACHE[query_lower]
+        except Exception:
+            pass
+
+    return query_clean
+
+
+def get_elevenlabs_client():
+    """Lazily initializes and returns the ElevenLabs API client."""
+    global _ELEVENLABS_CLIENT
+    if _ELEVENLABS_CLIENT is not None:
+        return _ELEVENLABS_CLIENT
+    api_key = os.environ.get("ELEVENLABS_API_KEY")
+    if not api_key or ElevenLabs is None:
+        return None
+    try:
+        _ELEVENLABS_CLIENT = ElevenLabs(api_key=api_key)
+        return _ELEVENLABS_CLIENT
+    except Exception as e:
+        print(f"[ElevenLabs Init Error]: {e}")
+        return None
+
+
+def speak_text_pyttsx3(text: str):
+    """Speaks text aloud using pyttsx3 with Windows SAPI5 voice (Fallback)."""
+    if pyttsx3 is None or not text:
+        return
+    try:
+        engine = pyttsx3.init()
+        engine.setProperty("rate", 170)
+
+        # Select Female voice if available
+        voices = engine.getProperty("voices")
+        female_voice = None
+        for v in voices:
+            v_name = v.name.lower()
+            if "zira" in v_name or "female" in v_name or "hazel" in v_name or "eva" in v_name:
+                female_voice = v.id
+                break
+            elif "david" not in v_name and female_voice is None:
+                female_voice = v.id
+
+        if female_voice:
+            engine.setProperty("voice", female_voice)
+
+        engine.say(text)
+        engine.runAndWait()
+    except Exception as e:
+        print(f"[pyttsx3 Voice Output Error]: {e}")
+
+
+def speak_text_elevenlabs(text: str) -> bool:
+    """Converts text to speech using ElevenLabs API and plays audio via pygame."""
+    client = get_elevenlabs_client()
+    if client is None:
+        return False
+
+    voice_choice = os.environ.get("ELEVENLABS_VOICE_ID") or os.environ.get("ELEVENLABS_VOICE", "Jessica")
+    voice_id = resolve_voice_id(client, voice_choice)
+    model_id = os.environ.get("ELEVENLABS_MODEL_ID", "eleven_flash_v2_5")
+
+    try:
+        audio_stream = client.text_to_speech.convert(
+            voice_id=voice_id,
+            text=text,
+            model_id=model_id,
+            output_format="mp3_44100_128",
+        )
+        audio_bytes = b"".join(chunk for chunk in audio_stream)
+
+        if not audio_bytes:
+            return False
+
+        if pygame is None:
+            print("[Voice Output Warning]: pygame not installed for audio playback. Falling back to pyttsx3.")
+            return False
+
+        if not pygame.mixer.get_init():
+            pygame.mixer.init()
+
+        audio_buffer = io.BytesIO(audio_bytes)
+        pygame.mixer.music.load(audio_buffer)
+        pygame.mixer.music.play()
+        clock = pygame.time.Clock()
+        while pygame.mixer.music.get_busy():
+            clock.tick(10)
+
+        return True
+    except Exception as e:
+        print(f"[ElevenLabs Voice Output Error]: {e}")
+        return False
+
+
+def prepare_text_for_speech(text: str, max_chars: int = 200) -> str:
+    """Prepares and caps text for speech (to ~200 chars) to conserve TTS credits."""
+    if not text:
+        return ""
+    clean = text.strip()
+    if len(clean) <= max_chars:
+        return clean
+
+    truncated = clean[:max_chars]
+    # Try finding sentence boundary within first 200 chars
+    last_punct = max(truncated.rfind('.'), truncated.rfind('!'), truncated.rfind('?'))
+    if last_punct > 80:
+        return truncated[:last_punct + 1].strip()
+
+    # Otherwise truncate at last word boundary
+    last_space = truncated.rfind(' ')
+    if last_space > 0:
+        truncated = truncated[:last_space]
+    return truncated.strip() + "..."
+
+
+def speak_text(text: str):
+    """Speaks text aloud using ElevenLabs API (primary) with pyttsx3 fallback.
+    Speech is capped at ~200 characters to conserve ElevenLabs free-tier credits."""
+    if not text:
+        return
+
+    set_state("speaking")
+    speech_text = prepare_text_for_speech(text, max_chars=200)
+
+    elevenlabs_key = os.environ.get("ELEVENLABS_API_KEY")
+    if elevenlabs_key:
+        success = speak_text_elevenlabs(speech_text)
+        if not success:
+            speak_text_pyttsx3(speech_text)
+    else:
+        speak_text_pyttsx3(speech_text)
+
+
+def record_audio_buffer(duration: int = 5, samplerate: int = 16000):
+    """Records microphone audio into a float32 numpy array and saves a debug wav file."""
+    if sd is None:
+        raise RuntimeError("sounddevice package is required. Run: pip install sounddevice")
+
+    channels = 1
+    print(f"\n[Microphone] 🎤 Recording for {duration} seconds... Speak now!")
+    audio_data = sd.rec(int(duration * samplerate), samplerate=samplerate, channels=channels, dtype="float32")
+    sd.wait()
+    print("[Microphone] ✔ Recording finished.")
+
+    # Save debug WAV file and print audio metadata for debugging
+    temp_dir = os.path.join(os.getcwd(), "temp")
+    os.makedirs(temp_dir, exist_ok=True)
+    wav_filepath = os.path.join(temp_dir, "debug_voice.wav")
+
+    if wavfile is not None:
+        int16_audio = (audio_data * 32767).astype("int16")
+        wavfile.write(wav_filepath, samplerate, int16_audio)
+        print(f"[Audio Debug] File Saved Path: {wav_filepath}")
+        print(f"[Audio Debug] Sample Rate:     {samplerate} Hz")
+        print(f"[Audio Debug] Channels:        {channels} (Mono)")
+
+    return audio_data.flatten()
+
+
+def record_audio_until_silence(
+    samplerate: int = 16000,
+    silence_threshold: float = 0.01,
+    silence_duration: float = 2.5,
+    max_duration: float = 15.0,
+    min_duration: float = 1.0,
+    chunk_ms: int = 100,
+):
+    """Records microphone audio until silence is detected.
+
+    Used by wake-word mode for natural-length voice capture instead of a
+    fixed-duration window.  Keeps recording while the user is speaking and
+    stops after *silence_duration* seconds of continuous silence.
+
+    Parameters
+    ----------
+    samplerate : int
+        Audio sample rate in Hz.
+    silence_threshold : float
+        RMS amplitude below which a chunk is considered silent.
+    silence_duration : float
+        Seconds of continuous silence required to stop recording.
+    max_duration : float
+        Maximum recording time in seconds (safety cap).
+    min_duration : float
+        Minimum recording time before silence detection kicks in.
+    chunk_ms : int
+        Size of each recording chunk in milliseconds.
+
+    Returns
+    -------
+    numpy.ndarray
+        Float32 audio array, identical in format to record_audio_buffer().
+    """
+    if sd is None:
+        raise RuntimeError("sounddevice package is required. Run: pip install sounddevice")
+
+    import numpy as np
+
+    chunk_samples = int(samplerate * chunk_ms / 1000)
+    max_chunks = int(max_duration * 1000 / chunk_ms)
+    min_chunks = int(min_duration * 1000 / chunk_ms)
+    silence_chunks_needed = int(silence_duration * 1000 / chunk_ms)
+
+    print("\n[Microphone] \U0001f3a4 Recording... (speak now, stops on ~2.5s of silence)")
+
+    recorded_chunks = []
+    consecutive_silent = 0
+
+    with sd.InputStream(samplerate=samplerate, channels=1, dtype="float32") as mic:
+        for chunk_idx in range(max_chunks):
+            data, _ = mic.read(chunk_samples)
+            recorded_chunks.append(data.copy())
+
+            # RMS amplitude of this chunk
+            rms = float(np.sqrt(np.mean(data ** 2)))
+
+            if rms < silence_threshold:
+                consecutive_silent += 1
+            else:
+                consecutive_silent = 0
+
+            # Stop once silence threshold met AND minimum recording time passed
+            if chunk_idx >= min_chunks and consecutive_silent >= silence_chunks_needed:
+                print("[Microphone] \U0001f92b Silence detected, processing...")
+                break
+        else:
+            # for-loop completed without break → hit max duration
+            print(f"[Microphone] \u23f1\ufe0f  Max recording time ({max_duration}s) reached, processing...")
+
+    if not recorded_chunks:
+        return np.array([], dtype="float32")
+
+    audio = np.concatenate(recorded_chunks, axis=0).flatten()
+
+    # Save debug WAV (mirrors record_audio_buffer behaviour)
+    temp_dir = os.path.join(os.getcwd(), "temp")
+    os.makedirs(temp_dir, exist_ok=True)
+    wav_filepath = os.path.join(temp_dir, "debug_voice.wav")
+    if wavfile is not None:
+        int16_audio = (audio * 32767).astype("int16")
+        wavfile.write(wav_filepath, samplerate, int16_audio)
+        duration_secs = len(audio) / samplerate
+        print(f"[Audio Debug] Recorded {duration_secs:.1f}s | File: {wav_filepath}")
+
+    return audio
+
+
+def transcribe_voice(audio_np) -> str:
+    """Transcribes float32 numpy audio buffer using faster-whisper (CTranslate2)."""
+    global _WHISPER_MODEL
+    if _FasterWhisperModel is None:
+        raise RuntimeError("faster-whisper package is required. Run: pip install faster-whisper")
+
+    if _WHISPER_MODEL is None:
+        print("[Whisper STT] Loading faster-whisper model ('small', int8 CPU)...")
+        _WHISPER_MODEL = _FasterWhisperModel("small", device="cpu", compute_type="int8")
+
+    print("[Whisper STT] Transcribing audio...")
+    t0 = time.monotonic()
+
+    # Guide Whisper to recognize 'Ekaash' correctly
+    segments, _info = _WHISPER_MODEL.transcribe(
+        audio_np,
+        initial_prompt="Ekaash, Hey Ekaash, my personal assistant Ekaash.",
+        language="en",
+        beam_size=5,
+    )
+    text = " ".join(seg.text for seg in segments).strip()
+
+    elapsed = time.monotonic() - t0
+    print(f"[Whisper STT] Transcribed in {elapsed:.1f}s")
+
+    # Normalize phonetic misspellings of Ekaash
+    phonetic_misspellings = ["Icaj", "Icash", "Ekash", "Akaash", "Ecash", "Ikash", "Ikaash", "icaj", "icash"]
+    for misspell in phonetic_misspellings:
+        text = text.replace(misspell, "Ekaash")
+
+    return text
+
+
+# ==============================================================================
+# Tool Implementations
+# ==============================================================================
+
+def open_app(app_name: str) -> str:
+    """Opens a Windows application by name."""
+    try:
+        subprocess.Popen(f'start "" "{app_name}"', shell=True)
+        return f"Successfully opened application '{app_name}'."
+    except Exception as e:
+        return f"Failed to open application '{app_name}': {e}"
+
+
+def take_screenshot() -> str:
+    """Captures and saves a screenshot to the screenshots directory."""
+    if ImageGrab is None:
+        return "Failed to take screenshot: Pillow package (PIL) is not installed. Please run 'pip install pillow'."
+    try:
+        folder = os.path.join(os.getcwd(), "screenshots")
+        os.makedirs(folder, exist_ok=True)
+        filename = f"screenshot_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+        filepath = os.path.join(folder, filename)
+        image = ImageGrab.grab()
+        image.save(filepath)
+        return f"Screenshot saved successfully at: {filepath}"
+    except Exception as e:
+        return f"Failed to take screenshot: {e}"
+
+
+def list_files(directory: str) -> str:
+    """Lists files and folders in a given directory."""
+    try:
+        target_dir = os.path.abspath(directory) if directory else os.getcwd()
+        if not os.path.exists(target_dir):
+            return f"Error: Directory '{target_dir}' does not exist."
+        if not os.path.isdir(target_dir):
+            return f"Error: Path '{target_dir}' is a file, not a directory."
+        items = os.listdir(target_dir)
+        if not items:
+            return f"Directory '{target_dir}' is empty."
+        output = [f"Contents of {target_dir}:"]
+        for item in items[:100]:
+            item_path = os.path.join(target_dir, item)
+            if os.path.isdir(item_path):
+                output.append(f"  [DIR]  {item}")
+            else:
+                size = os.path.getsize(item_path)
+                output.append(f"  [FILE] {item} ({size} bytes)")
+        if len(items) > 100:
+            output.append(f"  ... and {len(items) - 100} more items.")
+        return "\n".join(output)
+    except Exception as e:
+        return f"Failed to list directory '{directory}': {e}"
+
+
+def search_files(query: str, directory: str) -> str:
+    """Searches for matching files inside a directory tree."""
+    try:
+        target_dir = os.path.abspath(directory) if directory else os.getcwd()
+        if not os.path.exists(target_dir):
+            return f"Error: Directory '{target_dir}' does not exist."
+        matches = []
+        query_lower = query.lower()
+        for root, _, files in os.walk(target_dir):
+            for file in files:
+                if fnmatch.fnmatch(file.lower(), f"*{query_lower}*"):
+                    full_path = os.path.join(root, file)
+                    matches.append(full_path)
+                    if len(matches) >= 50:
+                        break
+            if len(matches) >= 50:
+                break
+        if not matches:
+            return f"No files matching '{query}' found in '{target_dir}'."
+        output = [f"Found {len(matches)} matching file(s):"]
+        for m in matches:
+            output.append(f"  - {m}")
+        return "\n".join(output)
+    except Exception as e:
+        return f"Search error in '{directory}': {e}"
+
+
+def read_file(path: str) -> str:
+    """Reads content from a text file under 1MB."""
+    try:
+        abs_path = os.path.abspath(path)
+        if not os.path.exists(abs_path):
+            return f"Error: File '{abs_path}' does not exist."
+        if os.path.isdir(abs_path):
+            return f"Error: '{abs_path}' is a directory."
+        size = os.path.getsize(abs_path)
+        if size > 1_048_576:
+            return f"Error: File '{abs_path}' ({size} bytes) exceeds the 1MB reading limit."
+        with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+            content = f.read()
+        return f"--- Content of {abs_path} ---\n{content}"
+    except Exception as e:
+        return f"Failed to read file '{path}': {e}"
+
+
+def get_system_info() -> str:
+    """Collects CPU, RAM, disk space, and battery status."""
+    try:
+        cpu_usage = psutil.cpu_percent(interval=0.5)
+        mem = psutil.virtual_memory()
+        disk = psutil.disk_usage("C:\\" if os.name == "nt" else "/")
+        battery = psutil.sensors_battery()
+
+        battery_str = "N/A (Desktop or battery info unavailable)"
+        if battery:
+            status = "Plugged in" if battery.power_plugged else "Discharging"
+            battery_str = f"{battery.percent}% ({status})"
+
+        info = [
+            "=== System Information ===",
+            f"CPU Usage:   {cpu_usage}%",
+            f"RAM Usage:   {mem.percent}% (Used: {mem.used // (1024**2)}MB / Total: {mem.total // (1024**2)}MB)",
+            f"Disk Space:  {disk.percent}% (Free: {disk.free // (1024**3)}GB / Total: {disk.total // (1024**3)}GB)",
+            f"Battery:     {battery_str}"
+        ]
+        return "\n".join(info)
+    except Exception as e:
+        return f"Failed to gather system information: {e}"
+
+
+def close_app(app_name: str) -> str:
+    """Closes a process by name."""
+    try:
+        base_name = app_name[:-4] if app_name.lower().endswith(".exe") else app_name
+        cmd = f"taskkill /IM {base_name}.exe /F"
+        res = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        if res.returncode == 0:
+            return f"Successfully closed process '{base_name}.exe'."
+        else:
+            return f"Failed to close process '{base_name}': {res.stderr.strip() or res.stdout.strip()}"
+    except Exception as e:
+        return f"Error closing process '{app_name}': {e}"
+
+
+def move_file(source: str, destination: str) -> str:
+    """Moves or renames a file."""
+    try:
+        src_abs = os.path.abspath(source)
+        dest_abs = os.path.abspath(destination)
+        if not os.path.exists(src_abs):
+            return f"Error: Source file '{src_abs}' does not exist."
+        shutil.move(src_abs, dest_abs)
+        return f"Successfully moved '{src_abs}' to '{dest_abs}'."
+    except Exception as e:
+        return f"Failed to move file: {e}"
+
+
+def delete_file(path: str) -> str:
+    """Deletes a file permanently."""
+    try:
+        abs_path = os.path.abspath(path)
+        if not os.path.exists(abs_path):
+            return f"Error: File '{abs_path}' does not exist."
+        if os.path.isdir(abs_path):
+            return f"Error: Path '{abs_path}' is a directory. Use file paths only."
+        os.remove(abs_path)
+        return f"Successfully deleted file '{abs_path}'."
+    except Exception as e:
+        return f"Failed to delete file '{path}': {e}"
+
+
+def search_web(query: str) -> str:
+    """Searches the web using Tavily API and returns a formatted summary of results."""
+    if TavilyClient is None:
+        return "Error: tavily-python package is not installed. Please run 'pip install tavily-python'."
+
+    api_key = os.environ.get("TAVILY_API_KEY")
+    if not api_key:
+        return "Error: TAVILY_API_KEY environment variable is not set. Get a free API key at https://tavily.com/"
+
+    if not query or not query.strip():
+        return "Please provide a search query."
+
+    try:
+        client = TavilyClient(api_key=api_key)
+        response = client.search(
+            query=query.strip(),
+            search_depth="basic",
+            max_results=5,
+            include_answer=True
+        )
+
+        results = []
+
+        # Include Tavily's AI-generated answer summary if available
+        answer = response.get("answer")
+        if answer:
+            results.append(f"=== Quick Answer ===\n{answer}")
+
+        # Format individual search results
+        search_results = response.get("results", [])
+        if search_results:
+            results.append("\n=== Search Results ===")
+            for i, item in enumerate(search_results, 1):
+                title = item.get("title", "No Title")
+                url = item.get("url", "")
+                content = item.get("content", "No content available.")
+                # Truncate long content snippets
+                if len(content) > 300:
+                    content = content[:300].rsplit(" ", 1)[0] + "..."
+                results.append(f"\n{i}. {title}\n   URL: {url}\n   {content}")
+
+        if not results:
+            return f"No results found for '{query}'."
+
+        # Append citation instruction so the LLM sees it alongside the data
+        results.append(
+            "\n=== CITATION INSTRUCTIONS ==="
+            "\nWhen presenting these results to the user, you MUST:"
+            "\n- ONLY use the URLs listed above. Do NOT invent or guess any URLs."
+            "\n- Attribute each piece of information to its source (e.g., 'According to [Title] (URL)')."
+            "\n- If the results above don't answer the question fully, say so honestly."
+        )
+
+        return "\n".join(results)
+    except Exception as e:
+        return f"Web search error: {e}"
+
+
+def execute_tool(name: str, args: dict) -> str:
+    """Executes the corresponding tool function by name."""
+    if name == "open_app":
+        return open_app(args.get("app_name", ""))
+    elif name == "take_screenshot":
+        return take_screenshot()
+    elif name == "list_files":
+        return list_files(args.get("directory", "."))
+    elif name == "search_files":
+        return search_files(args.get("query", ""), args.get("directory", "."))
+    elif name == "read_file":
+        return read_file(args.get("path", ""))
+    elif name == "get_system_info":
+        return get_system_info()
+    elif name == "close_app":
+        return close_app(args.get("app_name", ""))
+    elif name == "move_file":
+        return move_file(args.get("source", ""), args.get("destination", ""))
+    elif name == "delete_file":
+        return delete_file(args.get("path", ""))
+    elif name == "recall_memory":
+        return recall_memory(args.get("query", ""))
+    elif name == "search_web":
+        return search_web(args.get("query", ""))
+    return f"Unknown tool name: {name}"
+
+
+def get_confirmation_desc(name: str, args: dict) -> str:
+    """Formats a user-friendly description for Tier 2 confirmation prompts."""
+    if name == "close_app":
+        return f"close process '{args.get('app_name')}'"
+    elif name == "move_file":
+        return f"move/rename '{args.get('source')}' -> '{args.get('destination')}'"
+    elif name == "delete_file":
+        return f"permanently delete file '{args.get('path')}'"
+    return f"execute {name} with arguments {args}"
+
+
+def _slim_messages(messages: list, tool_result_max_chars: int = 500) -> list:
+    """Return a copy of *messages* with long tool-result contents truncated.
+
+    Tool results (role='tool') from search_web etc. can be 2 000+ tokens each.
+    This helper caps them before sending to the API without touching the live
+    messages list, so in-memory context remains coherent for future turns.
+    """
+    slimmed = []
+    for msg in messages:
+        role = getattr(msg, 'role', None) or (msg.get('role') if isinstance(msg, dict) else None)
+        if role == 'tool' and isinstance(msg, dict):
+            content = msg.get('content', '') or ''
+            if len(content) > tool_result_max_chars:
+                truncated = content[:tool_result_max_chars].rsplit(' ', 1)[0] + ' ... [truncated]'
+                msg = {**msg, 'content': truncated}
+        slimmed.append(msg)
+    return slimmed
+
+
+def process_user_query(client, model_name: str, messages: list, user_input: str, input_mode: str = "text"):
+    """Processes user input through Groq API, tool execution, memory logging, and TTS response."""
+    set_state("thinking")
+
+    # Check if user asked to remember a fact
+    extracted_fact = extract_and_save_fact(user_input)
+    if extracted_fact:
+        print(f"[Memory Engine] 💾 Remembered new fact: \"{extracted_fact}\"")
+        # Update system prompt in active conversation history
+        messages[0] = build_system_prompt()
+
+    # Save user message to persistent DB
+    save_message("user", user_input)
+    messages.append({"role": "user", "content": user_input})
+    # [Event Layer] Emit user_message
+    event_bus.emit("user_message", {"content": user_input, "input_mode": input_mode})
+
+    # Sliding context window: trim oldest messages to stay within token limits.
+    # Always keeps messages[0] (system prompt) + the last MAX_CONTEXT_MESSAGES entries.
+    if len(messages) > MAX_CONTEXT_MESSAGES + 1:
+        dropped = len(messages) - (MAX_CONTEXT_MESSAGES + 1)
+        messages[1:] = messages[-MAX_CONTEXT_MESSAGES:]
+        print(f"[Context] ♻️  Trimmed {dropped} old message(s) to stay within token limits.")
+
+    response = client.chat.completions.create(
+        model=model_name,
+        messages=_slim_messages(messages),
+        tools=TOOLS,
+        tool_choice="auto"
+    )
+
+    response_message = response.choices[0].message
+    messages.append(response_message)
+
+    if response_message.content:
+        print(f"\nEkaash: {response_message.content}")
+        save_message("assistant", response_message.content)
+        # [Event Layer] Emit assistant_message (first / direct reply)
+        event_bus.emit("assistant_message", {
+            "content":     response_message.content,
+            "is_follow_up": False,
+        })
+        speak_text(response_message.content)
+
+    tool_calls = response_message.tool_calls
+    if tool_calls:
+        for tool_call in tool_calls:
+            function_name = tool_call.function.name
+            tool_args = json.loads(tool_call.function.arguments or "{}")
+
+            print(f"\n[Tool Call] Requested: {function_name}({tool_args})")
+            # [Event Layer] Emit tool_started
+            event_bus.emit("tool_started", {
+                "tool_name":   function_name,
+                "args":        tool_args,
+                "tool_call_id": tool_call.id,
+                "tier":        2 if function_name in TIER_2_TOOLS else 1,
+            })
+
+            # Security Interceptor for Tier 2 Tools
+            if function_name in TIER_2_TOOLS:
+                action_desc = get_confirmation_desc(function_name, tool_args)
+                confirm = input(f"[CONFIRMATION REQUIRED] Ekaash wants to {action_desc}. Confirm? (y/n) > ").strip().lower()
+                if confirm not in ("y", "yes"):
+                    result = f"Action canceled by user. Tool '{function_name}' was NOT executed."
+                    print(f"[Tool Execution] Canceled by user.")
+                    # [Event Layer] Emit tool_failed (user denied)
+                    event_bus.emit("tool_failed", {
+                        "tool_name":   function_name,
+                        "args":        tool_args,
+                        "tool_call_id": tool_call.id,
+                        "reason":      "user_denied",
+                        "detail":      result,
+                    })
+                else:
+                    _t0 = time.monotonic()
+                    result = execute_tool(function_name, tool_args)
+                    _duration_ms = int((time.monotonic() - _t0) * 1000)
+                    print(f"[Tool Execution] Result: {result}")
+                    # [Event Layer] Emit tool_completed (Tier 2, confirmed)
+                    event_bus.emit("tool_completed", {
+                        "tool_name":      function_name,
+                        "args":           tool_args,
+                        "tool_call_id":   tool_call.id,
+                        "result_preview": event_bus._preview(result),
+                        "duration_ms":    _duration_ms,
+                    })
+            else:
+                _t0 = time.monotonic()
+                result = execute_tool(function_name, tool_args)
+                _duration_ms = int((time.monotonic() - _t0) * 1000)
+                print(f"[Tool Execution] Result: {result}")
+                # [Event Layer] Emit tool_completed (Tier 1)
+                event_bus.emit("tool_completed", {
+                    "tool_name":      function_name,
+                    "args":           tool_args,
+                    "tool_call_id":   tool_call.id,
+                    "result_preview": event_bus._preview(result),
+                    "duration_ms":    _duration_ms,
+                })
+
+            messages.append({
+                "tool_call_id": tool_call.id,
+                "role": "tool",
+                "name": function_name,
+                "content": result,
+            })
+
+        follow_up_response = client.chat.completions.create(
+            model=model_name,
+            messages=_slim_messages(messages),
+            tools=TOOLS
+        )
+
+        follow_up_message = follow_up_response.choices[0].message
+        messages.append(follow_up_message)
+
+        if follow_up_message.content:
+            print(f"\nEkaash: {follow_up_message.content}")
+            save_message("assistant", follow_up_message.content)
+            # [Event Layer] Emit assistant_message (follow-up after tool calls)
+            event_bus.emit("assistant_message", {
+                "content":      follow_up_message.content,
+                "is_follow_up": True,
+            })
+            speak_text(follow_up_message.content)
+
+
+SESSION_EXIT_PHRASES = {
+    "stop listening", "goodbye", "go to sleep", "that's all",
+    "that is all", "never mind", "nevermind", "exit", "quit",
+}
+
+SESSION_IDLE_TIMEOUT_S = 20.0  # End session after this many seconds of no speech
+
+
+def _run_conversation_session(client, model_name: str, messages: list):
+    """Multi-turn conversation session — keeps listening for follow-up
+    commands without requiring the wake word again.
+
+    Ends when the user says an exit phrase OR stays silent for
+    SESSION_IDLE_TIMEOUT_S seconds.
+    """
+    import numpy as np
+
+    print("\n[Conversation Session] 💬 Active — no need to repeat the wake word.")
+    print("[Conversation Session] Say 'goodbye' or 'stop listening' to end, or stay silent for 20s.\n")
+
+    consecutive_empty = 0
+    # How many consecutive empty recordings = timeout.
+    # record_audio_until_silence waits up to max_duration (15s) per attempt,
+    # but typically returns in ~3-4s of silence.  We use a shorter
+    # silence_duration here (3s) so each "idle probe" is ~4s.
+    # Two consecutive empties ≈ 8-10s + processing ≈ ~20s total idle time.
+    MAX_CONSECUTIVE_EMPTY = 2
+
+    while True:
+        try:
+            set_state("listening")
+            # Use a shorter silence window for session turns so we don't wait
+            # too long per recording attempt, but still capture full sentences.
+            audio_buffer = record_audio_until_silence(
+                silence_duration=2.5,
+                max_duration=15.0,
+                min_duration=0.5,
+            )
+            user_input = transcribe_voice(audio_buffer)
+
+            if not user_input or not user_input.strip():
+                consecutive_empty += 1
+                print(f"[Conversation Session] No speech detected ({consecutive_empty}/{MAX_CONSECUTIVE_EMPTY}).")
+                if consecutive_empty >= MAX_CONSECUTIVE_EMPTY:
+                    print("[Conversation Session] ⏱️  Idle timeout — ending session.")
+                    break
+                continue
+
+            # Reset idle counter on any speech
+            consecutive_empty = 0
+
+            # Check for exit phrases
+            input_lower = user_input.strip().lower()
+            if any(phrase in input_lower for phrase in SESSION_EXIT_PHRASES):
+                print(f"\nYou (Voice Transcribed) > {user_input}")
+                speak_text("Alright, going back to sleep. Say the wake word when you need me.")
+                break
+
+            print(f"\nYou (Voice Transcribed) > {user_input}")
+            process_user_query(client, model_name, messages, user_input, input_mode="voice")
+            print()
+
+        except Exception as e:
+            print(f"\n[Conversation Session Error]: {e}\n")
+            break
+
+    print("[Conversation Session] 🔚 Ended — say the wake word to start again.\n")
+
+
+def run_wake_word_mode(client, model_name: str, messages: list):
+    """Always-listening background wake-word detection using openWakeWord (100% local).
+
+    Uses a custom ONNX model (hey_ekaash.onnx) if available, otherwise falls
+    back to the built-in hey_jarvis model.  Once the wake word triggers,
+    enters a multi-turn conversation session so the user can ask follow-up
+    questions without repeating the wake word.
+    """
+    if Model is None or openwakeword is None:
+        print("\n[Error]: openwakeword and onnxruntime packages are required for Wake-Word Mode.")
+        print("Please run: pip install openwakeword onnxruntime sounddevice\n")
+        return
+
+    if sd is None:
+        print("\n[Error]: sounddevice package is required for recording audio.")
+        print("Please run: pip install sounddevice\n")
+        return
+
+    custom_model_env = os.environ.get("OPENWAKEWORD_MODEL_PATH") or os.environ.get("WAKEWORD_MODEL_PATH")
+    
+    # Candidate paths for custom Ekaash ONNX models
+    candidate_paths = [
+        custom_model_env,
+        "hey_ekaash.onnx",
+        "ekaash.onnx",
+        os.path.join("models", "hey_ekaash.onnx"),
+        os.path.join("models", "ekaash.onnx"),
+    ]
+
+    selected_model_path = None
+    for path in candidate_paths:
+        if path and os.path.exists(path):
+            selected_model_path = path
+            break
+
+    try:
+        if selected_model_path:
+            print(f"[Wake Word Engine] Loading custom Ekaash wake-word model: {selected_model_path}")
+            oww_model = Model(wakeword_models=[selected_model_path], inference_framework="onnx")
+            kw_name = os.path.basename(selected_model_path).replace(".onnx", "").replace("_", " ").title()
+        else:
+            model_key = os.environ.get("OPENWAKEWORD_MODEL") or os.environ.get("WAKEWORD_MODEL", "hey_jarvis")
+            print(f"[Wake Word Engine] Initializing openWakeWord engine...")
+            print(f"[Notice] Custom 'hey_ekaash.onnx' not found in project folder. Defaulting to '{model_key}'.")
+            print("         To use 'Hey Ekaash', place 'hey_ekaash.onnx' in the project directory.")
+            oww_model = Model(wakeword_models=[model_key], inference_framework="onnx")
+            kw_name = model_key
+
+        chunk_size = 1280  # 80ms chunk at 16kHz
+        sample_rate = 16000
+
+        print("\n==================================================")
+        print(f"   [Wake-Word Mode Active] Listening for '{kw_name}'")
+        print("   (Press Ctrl+C to return to main menu)")
+        print("==================================================\n")
+
+        with sd.InputStream(samplerate=sample_rate, channels=1, dtype='int16', blocksize=chunk_size) as stream:
+            while True:
+                audio_frame, _ = stream.read(chunk_size)
+                audio_data = audio_frame.flatten()
+
+                prediction = oww_model.predict(audio_data)
+
+                detected = False
+                for mdl, score in prediction.items():
+                    if score >= 0.5:
+                        detected = True
+                        break
+
+                if detected:
+                    print(f"\n[Wake Word Detected] 🎤 Listening...")
+                    speak_text("Yes, I am listening.")
+                    oww_model.reset()
+
+                    # Pause ONNX stream while in conversation session
+                    stream.stop()
+                    try:
+                        set_state("listening")
+                        # Record + process the FIRST command
+                        audio_buffer = record_audio_until_silence()
+                        user_input = transcribe_voice(audio_buffer)
+                        if user_input:
+                            print(f"\nYou (Voice Transcribed) > {user_input}")
+                            process_user_query(client, model_name, messages, user_input, input_mode="voice")
+
+                            # Enter multi-turn conversation session
+                            _run_conversation_session(client, model_name, messages)
+                        else:
+                            print("\n[Notice]: No speech detected.")
+                    except Exception as e:
+                        print(f"\n[Voice STT Error]: {e}\n")
+                    finally:
+                        stream.start()
+                        oww_model.reset()
+
+                    set_state("listening")
+                    print(f"[Wake-Word Mode] Resuming listening for '{kw_name}'...\n")
+
+    except KeyboardInterrupt:
+        print("\n[Wake-Word Mode] Returned to main menu.\n")
+    except Exception as e:
+        print(f"\n[Wake-Word Error]: {e}\n")
+
+
+# ==============================================================================
+# Main Runner Loop
+# ==============================================================================
+
+def run_ekaash():
+    global _health_monitor
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    api_key = os.environ.get("GROQ_API_KEY")
+    if not api_key:
+        print("Error: GROQ_API_KEY environment variable is not set.")
+        print("Get a free API key at: https://console.groq.com/")
+        print("\nPlease set your GROQ_API_KEY in a .env file or terminal before running Ekaash:")
+        print("  .env file:          GROQ_API_KEY=your_api_key_here")
+        print("  Windows PowerShell: $env:GROQ_API_KEY=\"your_api_key_here\"")
+        print("  Windows CMD:        set GROQ_API_KEY=your_api_key_here")
+        sys.exit(1)
+
+    client = Groq(api_key=api_key)
+    model_name = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
+
+    print("==================================================")
+    print("      Ekaash - Personal AI Assistant (v0.5)      ")
+    print("==================================================")
+    print("Interaction Options:")
+    print("  • Type your message directly")
+    print("  • Type 'v' or press Enter on empty line for Push-to-Talk")
+    print("  • Type 'w' for Always-Listening Wake-Word Mode")
+    print("  • Type 'pause monitoring' / 'resume monitoring' to toggle health monitor")
+    print("  • Type 'exit' or 'quit' to exit\n")
+
+    init_memory_db()
+    system_prompt = build_system_prompt()
+    messages = [system_prompt]
+
+    # Load last 10-15 exchanges (~30 messages) from persistent memory
+    recent_history = get_recent_conversations(limit=30)
+    for msg in recent_history:
+        messages.append({"role": msg["role"], "content": msg["content"]})
+
+    facts_count = len(get_all_facts())
+    history_count = len(recent_history)
+    print(f"[Memory Engine] 🧠 Persistent memory loaded ({facts_count} facts, {history_count} recent messages).")
+
+    # Start proactive system health monitor (daemon thread)
+    _health_monitor = SystemHealthMonitor()
+    _health_monitor.start()
+    print(f"[Health Monitor] 🩺 Proactive system monitoring active (every {MONITOR_INTERVAL_SECONDS}s).")
+
+    while True:
+        try:
+            set_state("idle")
+            raw_input = input("You (Type, 'v' for voice, 'w' for wake-word) > ").strip()
+
+            if raw_input.lower() in ("exit", "quit"):
+                print("Goodbye!")
+                if _health_monitor:
+                    _health_monitor.stop()
+                speak_text("Goodbye!")
+                break
+
+            # --- Monitoring pause/resume commands ---
+            if raw_input.lower() in ("pause monitoring", "pause monitor", "stop monitoring"):
+                if _health_monitor and not _health_monitor.is_paused:
+                    _health_monitor.pause()
+                    print("[Health Monitor] ⏸️  System monitoring paused.")
+                    speak_text("System monitoring paused. I won't check on things until you resume.")
+                else:
+                    print("[Health Monitor] Already paused.")
+                continue
+
+            if raw_input.lower() in ("resume monitoring", "resume monitor", "start monitoring"):
+                if _health_monitor and _health_monitor.is_paused:
+                    _health_monitor.resume()
+                    print("[Health Monitor] ▶️  System monitoring resumed.")
+                    speak_text("System monitoring resumed. I'll keep an eye on things.")
+                else:
+                    print("[Health Monitor] Already running.")
+                continue
+
+            if raw_input.lower() in ("w", "wake", "wakeword"):
+                # Always-listening Wake Word Mode
+                run_wake_word_mode(client, model_name, messages)
+                continue
+
+            user_input = ""
+
+            if raw_input.lower() in ("v", "voice", ""):
+                # Push-to-Talk Voice Mode
+                try:
+                    set_state("listening")
+                    audio_buffer = record_audio_buffer(duration=5)
+                    user_input = transcribe_voice(audio_buffer)
+                    print(f"\nYou (Voice Transcribed) > {user_input}")
+                except Exception as e:
+                    print(f"\n[Voice STT Error]: {e}\n")
+                    continue
+                _input_mode = "voice"
+            else:
+                user_input = raw_input
+                _input_mode = "text"
+
+            if not user_input:
+                print("\n[Notice]: No speech detected or input was empty.\n")
+                continue
+
+            process_user_query(client, model_name, messages, user_input, input_mode=_input_mode)
+            print()
+
+        except KeyboardInterrupt:
+            print("\nGoodbye!")
+            if _health_monitor:
+                _health_monitor.stop()
+            speak_text("Goodbye!")
+            break
+        except Exception as e:
+            print(f"\n[Error]: {e}\n")
+
+
+if __name__ == "__main__":
+    run_ekaash()

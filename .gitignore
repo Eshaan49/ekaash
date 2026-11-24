@@ -1,0 +1,27 @@
+# Environment variables
+.env
+
+# Python cache & virtualenv
+__pycache__/
+*.pyc
+.venv/
+env/
+venv/
+
+# Output directories
+screenshots/
+temp/
+
+# SQLite Persistent Memory
+memory.db
+*.db
+*.sqlite
+*.db-journal
+
+# Runtime state file (UI overlay)
+status.json
+status.json.tmp
+
+# Event log & local backups
+events.jsonl
+backups/
