@@ -48,7 +48,7 @@ Ekaash is Eshaan's personalized AI agent, in the spirit of JARVIS/FRIDAY from Ir
 ## Current state (2026-11-25)
 - Baseline commit 6b307a0 on master. Milestone 1 (branch milestone-1-speed: model loads at startup, beam_size=1 + vad_filter, per-turn [Timing] lines) tested and committed, merged into master.
 - Milestone 2A verified live and merged into master: three search turns answered with no fallback, plain questions answered directly (no search), spoken-style follow-up working. 12 unit tests in tests/test_followup.py, all passing.
-- Milestone 2B done and approved, committed on branch milestone-2b-reliability, NOT merged into master yet: markdown/URL stripping before TTS, strict 1-3 sentence voice-answer rules with no lists and no spoken sources, a speech lock so alerts and replies can't overlap, health alerts held while a conversation is active, and tool-call argument validation with one retry. 47 unit tests across tests/, all passing. The speech-overlap and alert-hold behaviour has unit tests with fakes; the by-hand voice check of those two was not reported to Claude.
+- Milestone 2B done, approved and merged into master (fast-forward to abdef59): markdown/URL stripping before TTS, strict 1-3 sentence voice-answer rules with no lists and no spoken sources, a speech lock so alerts and replies can't overlap, health alerts held while a conversation is active, and tool-call argument validation with one retry. 47 unit tests across tests/, all passing. The speech-overlap and alert-hold behaviour has unit tests with fakes; the by-hand voice check of those two was not reported to Claude.
 - Next: UI design work (orb and dashboard).
 - Wake word and conversation session verified working after the timing change.
 - Watch item: a longer question with a mid-sentence pause was transcribed as just "Capital of Japan." (possible vad_filter clipping). Re-check later.
@@ -68,7 +68,7 @@ Voice conversation, PC control and automation, research with citations, producti
 1. Speed baseline and timing (done, merged)
 2. Reliability fixes, split into 2A and 2B
    - 2A (done, verified live, merged): bugs 2 and 3, silent turns and stale searches
-   - 2B (done, approved; on branch milestone-2b-reliability, not merged yet): markdown stripping before TTS, strict voice-answer rules, speech lock, alerts held during conversations, tool-argument validation with one retry
+   - 2B (done, approved, merged): markdown stripping before TTS, strict voice-answer rules, speech lock, alerts held during conversations, tool-argument validation with one retry
 3. Human voice (ElevenLabs credit strategy vs local neural voice, with measurements)
 4. Concise human conversation style and the custom "Hey Ekaash"/"Ekaash" wake word
 5. Orb (appears on wake) and the dashboard
