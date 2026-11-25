@@ -42,8 +42,11 @@ Ekaash is Eshaan's personalized AI agent, in the spirit of JARVIS/FRIDAY from Ir
 - After a tool call, always give a spoken answer. Never end a turn silently.
 - Cite sources by name when using web results; never invent URLs.
 
-## Current state (2026-11-24)
+## Current state (2026-11-25)
 - Baseline commit 6b307a0 on master. Milestone 1 (branch milestone-1-speed: model loads at startup, beam_size=1 + vad_filter, per-turn [Timing] lines) tested and committed, merged into master.
+- Milestone 2A implemented and unit-tested (12 tests in tests/test_followup.py, all passing), committed on branch milestone-2a-silent-turns, NOT merged. Still pending: a live voice/text test on a search question against real Groq.
+- Next: UI design work (orb and dashboard).
+- Still to do in 2B: malformed search_web validation, pyttsx3 overlap ("run loop already started"), alerts interrupting conversations.
 - Wake word and conversation session verified working after the timing change.
 - Watch item: a longer question with a mid-sentence pause was transcribed as just "Capital of Japan." (possible vad_filter clipping). Re-check later.
 - Measured: STT about 1.7-2.1s, LLM about 0.6-1.1s, plain-reply total about 2.5-3.0s (before the 2.5s end-of-speech silence wait).
@@ -52,10 +55,10 @@ Ekaash is Eshaan's personalized AI agent, in the spirit of JARVIS/FRIDAY from Ir
 
 ## Known bugs (fix in this order)
 1. hey_jarvis ONNX model files are missing from the venv (openwakeword.utils.download_models() must be run with the venv interpreter).
-2. Silent turn: after a tool call, the follow-up Groq call in process_user_query() has no error handling; empty content or a second tool call ends the turn with no reply, and the unanswered question is saved to memory.db.
-3. Stale searches: the system prompt has no date, and unanswered questions from failed turns are reloaded into context at startup and by the 4-message window, so the model searches for old topics.
+2. FIXED in Milestone 2A (in review; needs a by-hand voice check). Silent turn: after a tool call, the follow-up Groq call in process_user_query() had no error handling; empty content or a second tool call ended the turn with no reply, and the unanswered question was saved to memory.db. Now: the follow-up is "flattened": tool results are sent as one plain user message with no tools, and tool rounds are not stored in history (only plain-text replies). Reason, measured against Groq: replaying the real tool-call message with tools + tool_choice="none" failed 5/5 with 400 tool_use_failed (gpt-oss tried to call search_web again); flattened answered 4/4. Empty content, tool calls or any Groq/tool error still give a printed, spoken and saved fallback reply plus a "[Reply Fallback]" diagnostic line that includes Groq's error code. Covered by tests/test_followup.py.
+3. FIXED in Milestone 2A (in review; needs a by-hand voice check). Stale searches: the system prompt had no date, and unanswered questions from failed turns were reloaded into context at startup and by the 4-message window, so the model searched for old topics. Now: today's date and a search-date rule are in the system prompt (rebuilt every turn), and unanswered questions are skipped at startup and in the context window (memory.db is not modified).
 4. Whisper mishears names (e.g. "Jensen Huang" heard as "Jensen Wong"); consider a vocabulary/initial_prompt list.
-5. Occasional malformed tool call (search_web without "query") returns a 400 from Groq; add validation and retry.
+5. Occasional malformed tool call (search_web without "query", or gpt-oss browser-style arguments such as {"cursor": 0, "id": 1}) returns a 400 from Groq. Shares bug 2's root cause: the model repeats or imitates a tool call when one is in the history (seen in the 2A diagnostics). Partly mitigated in 2A because tool rounds are no longer replayed; argument validation and retry still to do in 2B.
 6. pyttsx3 sometimes errors with "run loop already started" when alerts and replies overlap.
 7. Proactive RAM alerts can interrupt a conversation; hold or queue alerts while the user is mid-session.
 8. Context is trimmed to 4 messages to fit the Groq free tier; revisit once the budget is known.
@@ -64,11 +67,14 @@ Ekaash is Eshaan's personalized AI agent, in the spirit of JARVIS/FRIDAY from Ir
 Voice conversation, PC control and automation, research with citations, productivity (notes, reminders, calendar stored locally in SQLite; Google Calendar sync is optional later), and the orb plus dashboard UI. Out of v1: offline LLM, email/messaging integrations, multi-agent features.
 
 ## Milestone roadmap (proposed, adjustable)
-1. Speed baseline and timing (in progress)
+1. Speed baseline and timing (done, merged)
 2. Reliability fixes: bugs 1, 2, 3, 5, 6, 7
+   - 2A: bugs 2 and 3, silent turns and stale searches (in review, branch milestone-2a-silent-turns)
+   - 2B: bugs 1, 5, 6, 7 (not started)
 3. Human voice (ElevenLabs credit strategy vs local neural voice, with measurements)
 4. Concise human conversation style and the custom "Hey Ekaash"/"Ekaash" wake word
 5. Orb (appears on wake) and the dashboard
 6. Productivity tools
 7. PC control expansion
 8. Test suite, README, packaging, demo, GitHub release
+9. Agent loop with multi-step tool chaining (needs a design that avoids replaying tool-call history; revisit in the architecture phase)
