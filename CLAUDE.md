@@ -62,6 +62,7 @@ Ekaash is Eshaan's personalized AI agent, in the spirit of JARVIS/FRIDAY from Ir
 6. pyttsx3 sometimes errors with "run loop already started" when alerts and replies overlap.
 7. Proactive RAM alerts can interrupt a conversation; hold or queue alerts while the user is mid-session.
 8. Context is trimmed to 4 messages to fit the Groq free tier; revisit once the budget is known.
+- Watch: one search turn had LLM 13.2s (others about 1-1.6s); cause unknown (possibly Groq free-tier throttling).
 
 ## v1 scope
 Voice conversation, PC control and automation, research with citations, productivity (notes, reminders, calendar stored locally in SQLite; Google Calendar sync is optional later), and the orb plus dashboard UI. Out of v1: offline LLM, email/messaging integrations, multi-agent features.
