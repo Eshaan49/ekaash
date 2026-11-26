@@ -102,7 +102,7 @@ class MainLoopTests(unittest.TestCase):
         for name, p in [("pq", mock.patch.object(main, "process_user_query")),
                         ("speak", mock.patch.object(main, "speak_text")),
                         ("state", mock.patch.object(main, "set_state")),
-                        ("wake", mock.patch.object(main, "run_wake_word_mode")),
+                        ("listen", mock.patch.object(main, "_listening_command")),
                         ("rec", mock.patch.object(main, "record_audio_buffer", return_value="audio")),
                         ("stt", mock.patch.object(main, "transcribe_voice", return_value="what time is it")),
                         ("timing", mock.patch.object(main, "_print_turn_timing")),
@@ -147,9 +147,11 @@ class MainLoopTests(unittest.TestCase):
         self.run_lines("resume monitoring", "exit")
         self.monitor.resume.assert_called_once()
 
-    def test_w_enters_wake_word_mode(self):
-        self.run_lines("w", "exit")
-        self.mocks["wake"].assert_called_once_with(self.client, "m", self.messages)
+    def test_w_now_turns_the_always_on_wake_word_back_on(self):
+        self.run_lines("w", "pause listening", "exit")
+        kinds = [c.args[1] for c in self.mocks["listen"].call_args_list]
+        self.assertEqual(kinds, ["resume_listening", "pause_listening"])
+        self.mocks["pq"].assert_not_called()
 
     def test_enter_and_v_do_push_to_talk(self):
         for line in ["", "v"]:
@@ -172,9 +174,11 @@ class MainLoopTests(unittest.TestCase):
         self.assertIn("[Error]: boom", output)
         self.assertEqual(self.mocks["pq"].call_count, 2)
 
-    def test_listening_commands_from_later_stages_are_ignored_for_now(self):
+    def test_listening_commands_from_the_orb(self):
         self.run_lines(cq.make_command("pause_listening", source="orb"),
                        cq.make_command("resume_listening", source="orb"), "exit")
+        kinds = [c.args[1] for c in self.mocks["listen"].call_args_list]
+        self.assertEqual(kinds, ["pause_listening", "resume_listening"])
         self.mocks["pq"].assert_not_called()
         self.mocks["rec"].assert_not_called()
 

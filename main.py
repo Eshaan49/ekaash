@@ -87,9 +87,11 @@ try:
 except Exception:
     ui_launch = None
 
-from command_queue import CommandQueue, ConsoleReader, InboxWatcher  # one input queue for all inputs
+from command_queue import CommandQueue, ConsoleReader, InboxWatcher, make_command  # one input queue for all inputs
+import wake_listener                    # always-on wake word (background thread)
+from hotkey import GlobalHotkey         # Ctrl+Alt+E push-to-talk from any app
 
-CONSOLE_PROMPT = "You (Type, 'v' for voice, 'w' for wake-word) > "
+CONSOLE_PROMPT = "You (type, or 'v' to talk) > "
 
 # ==============================================================================
 # Tool Schemas (Groq / OpenAI Format)
@@ -2050,26 +2052,18 @@ def _run_conversation_session(client, model_name: str, messages: list):
     print("[Conversation Session] 🔚 Ended — say the wake word to start again.\n")
 
 
-def run_wake_word_mode(client, model_name: str, messages: list):
-    """Always-listening background wake-word detection using openWakeWord (100% local).
+WAKE_ACK = "Yes, I am listening."
+NO_WAKE_ENV = "EKAASH_NO_WAKE"   # set to 1 to start without the always-on wake word
 
-    Uses a custom ONNX model (hey_ekaash.onnx) if available, otherwise falls
-    back to the built-in hey_jarvis model.  Once the wake word triggers,
-    enters a multi-turn conversation session so the user can ask follow-up
-    questions without repeating the wake word.
-    """
+
+def _load_wake_model():
+    """Loads the wake-word model: a custom 'Hey Ekaash' ONNX model if one is present,
+    otherwise the built-in fallback (hey_jarvis). Returns (model, keyword); raises if
+    openWakeWord isn't installed. Runs on the wake-word listener's thread."""
     if Model is None or openwakeword is None:
-        print("\n[Error]: openwakeword and onnxruntime packages are required for Wake-Word Mode.")
-        print("Please run: pip install openwakeword onnxruntime sounddevice\n")
-        return
-
-    if sd is None:
-        print("\n[Error]: sounddevice package is required for recording audio.")
-        print("Please run: pip install sounddevice\n")
-        return
+        raise RuntimeError("openwakeword and onnxruntime are required (pip install openwakeword onnxruntime)")
 
     custom_model_env = os.environ.get("OPENWAKEWORD_MODEL_PATH") or os.environ.get("WAKEWORD_MODEL_PATH")
-    _wake_armed = False  # set once listening starts; reported as "off" again on the way out
 
     # Candidate paths for custom Ekaash ONNX models
     candidate_paths = [
@@ -2086,86 +2080,100 @@ def run_wake_word_mode(client, model_name: str, messages: list):
             selected_model_path = path
             break
 
+    if selected_model_path:
+        print(f"[Wake Word Engine] Loading custom Ekaash wake-word model: {selected_model_path}")
+        model = Model(wakeword_models=[selected_model_path], inference_framework="onnx")
+        return model, os.path.basename(selected_model_path).replace(".onnx", "").replace("_", " ").title()
+
+    model_key = os.environ.get("OPENWAKEWORD_MODEL") or os.environ.get("WAKEWORD_MODEL", "hey_jarvis")
+    print(f"[Notice] Custom 'hey_ekaash.onnx' not found in project folder. Defaulting to '{model_key}'.")
+    print("         To use 'Hey Ekaash', place 'hey_ekaash.onnx' in the project directory.")
+    return Model(wakeword_models=[model_key], inference_framework="onnx"), model_key
+
+
+def _open_wake_stream():
+    """Opens and starts the 16 kHz mono microphone stream the wake-word model listens to."""
+    if sd is None:
+        raise RuntimeError("sounddevice is required (pip install sounddevice)")
+    stream = sd.InputStream(samplerate=wake_listener.SAMPLE_RATE, channels=1, dtype="int16",
+                            blocksize=wake_listener.CHUNK)
+    stream.start()
+    return stream
+
+
+def _handle_wake_turn(client, model_name: str, messages: list):
+    """The wake word was heard: acknowledge, record one command, answer it, then keep a
+    conversation session going so follow-ups don't need the wake word (same steps as the
+    old wake-word mode). The listener is paused by the main loop while this runs."""
+    print("\n[Wake Word Detected] 🎤 Listening...")
+    speak_text(WAKE_ACK)
+    _conversation_enter()  # hold health alerts until the session ends
     try:
-        if selected_model_path:
-            print(f"[Wake Word Engine] Loading custom Ekaash wake-word model: {selected_model_path}")
-            oww_model = Model(wakeword_models=[selected_model_path], inference_framework="onnx")
-            kw_name = os.path.basename(selected_model_path).replace(".onnx", "").replace("_", " ").title()
+        set_state("listening")
+        # Record + process the FIRST command
+        audio_buffer = record_audio_until_silence()
+        _t_rec_stop = time.perf_counter()
+        user_input = transcribe_voice(audio_buffer)
+        _stt_s = time.perf_counter() - _t_rec_stop
+        if user_input:
+            print(f"\nYou (Voice Transcribed) > {user_input}")
+            _timing = {}
+            process_user_query(client, model_name, messages, user_input, input_mode="voice", timing=_timing)
+            _print_turn_timing(_t_rec_stop, _stt_s, _timing)
+
+            # Enter multi-turn conversation session
+            _run_conversation_session(client, model_name, messages)
         else:
-            model_key = os.environ.get("OPENWAKEWORD_MODEL") or os.environ.get("WAKEWORD_MODEL", "hey_jarvis")
-            print(f"[Wake Word Engine] Initializing openWakeWord engine...")
-            print(f"[Notice] Custom 'hey_ekaash.onnx' not found in project folder. Defaulting to '{model_key}'.")
-            print("         To use 'Hey Ekaash', place 'hey_ekaash.onnx' in the project directory.")
-            oww_model = Model(wakeword_models=[model_key], inference_framework="onnx")
-            kw_name = model_key
-
-        chunk_size = 1280  # 80ms chunk at 16kHz
-        sample_rate = 16000
-
-        print("\n==================================================")
-        print(f"   [Wake-Word Mode Active] Listening for '{kw_name}'")
-        print("   (Press Ctrl+C to return to main menu)")
-        print("==================================================\n")
-
-        with sd.InputStream(samplerate=sample_rate, channels=1, dtype='int16', blocksize=chunk_size) as stream:
-            # [Event Layer] Dashboard status strip: WAKE WORD · ARMED (cleared in finally below)
-            event_bus.emit("wake_word", {"armed": True, "keyword": kw_name})
-            _wake_armed = True
-            while True:
-                audio_frame, _ = stream.read(chunk_size)
-                audio_data = audio_frame.flatten()
-
-                prediction = oww_model.predict(audio_data)
-
-                detected = False
-                for mdl, score in prediction.items():
-                    if score >= 0.5:
-                        detected = True
-                        break
-
-                if detected:
-                    print(f"\n[Wake Word Detected] 🎤 Listening...")
-                    speak_text("Yes, I am listening.")
-                    oww_model.reset()
-
-                    # Pause ONNX stream while in conversation session
-                    stream.stop()
-                    _conversation_enter()  # hold health alerts until the session ends
-                    try:
-                        set_state("listening")
-                        # Record + process the FIRST command
-                        audio_buffer = record_audio_until_silence()
-                        _t_rec_stop = time.perf_counter()
-                        user_input = transcribe_voice(audio_buffer)
-                        _stt_s = time.perf_counter() - _t_rec_stop
-                        if user_input:
-                            print(f"\nYou (Voice Transcribed) > {user_input}")
-                            _timing = {}
-                            process_user_query(client, model_name, messages, user_input, input_mode="voice", timing=_timing)
-                            _print_turn_timing(_t_rec_stop, _stt_s, _timing)
-
-                            # Enter multi-turn conversation session
-                            _run_conversation_session(client, model_name, messages)
-                        else:
-                            print("\n[Notice]: No speech detected.")
-                    except Exception as e:
-                        print(f"\n[Voice STT Error]: {e}\n")
-                    finally:
-                        _conversation_exit()
-                        stream.start()
-                        oww_model.reset()
-
-                    set_state("listening")
-                    print(f"[Wake-Word Mode] Resuming listening for '{kw_name}'...\n")
-
-    except KeyboardInterrupt:
-        print("\n[Wake-Word Mode] Returned to main menu.\n")
+            print("\n[Notice]: No speech detected.")
     except Exception as e:
-        print(f"\n[Wake-Word Error]: {e}\n")
+        print(f"\n[Voice STT Error]: {e}\n")
     finally:
-        if _wake_armed:
-            event_bus.emit("wake_word", {"armed": False})
+        _conversation_exit()
 
+
+def _handle_push_to_talk_turn(client, model_name: str, messages: list, source: str):
+    """Push-to-talk from the hotkey or the dashboard mic: one voice turn that records until
+    you stop speaking (the terminal's 'v' keeps its fixed 5-second recording)."""
+    print(f"\n[{source.title()}] 🎤 Push-to-talk: speak now...")
+    _conversation_enter()
+    try:
+        set_state("listening")
+        audio_buffer = record_audio_until_silence()
+        _t_rec_stop = time.perf_counter()
+        user_input = transcribe_voice(audio_buffer)
+        _stt_s = time.perf_counter() - _t_rec_stop
+        if user_input:
+            print(f"\nYou (Voice Transcribed) > {user_input}")
+            _timing = {}
+            process_user_query(client, model_name, messages, user_input, input_mode="voice", timing=_timing)
+            _print_turn_timing(_t_rec_stop, _stt_s, _timing)
+        else:
+            print("\n[Notice]: No speech detected.")
+    except Exception as e:
+        print(f"\n[Voice STT Error]: {e}\n")
+    finally:
+        _conversation_exit()
+
+
+def _listening_command(listener, kind: str):
+    """'pause listening' / 'resume listening' (terminal now, the orb's menu in stage 6d)."""
+    if listener is None or not listener.available:
+        print("[Wake Word] Not available on this run (push-to-talk and typing still work).")
+        return
+    if kind == "pause_listening":
+        if listener.user_paused:
+            print("[Wake Word] Already paused.")
+            return
+        listener.pause("user", wait=False)
+        print(f"[Wake Word] ⏸️  Listening paused. Type 'resume listening' to listen for '{listener.keyword}' again.")
+        speak_text("Listening paused.")
+    else:
+        if not listener.user_paused:
+            print(f"[Wake Word] Already listening for '{listener.keyword}'.")
+            return
+        listener.resume("user")
+        print(f"[Wake Word] ▶️  Listening for '{listener.keyword}' again.")
+        speak_text("I'm listening again.")
 
 # ==============================================================================
 # Main Runner Loop
@@ -2201,8 +2209,9 @@ def run_ekaash():
     print("==================================================")
     print("Interaction Options:")
     print("  • Type your message directly")
+    print("  • Say the wake word any time (always listening), or press Ctrl+Alt+E to talk from any app")
     print("  • Type 'v' or press Enter on empty line for Push-to-Talk")
-    print("  • Type 'w' for Always-Listening Wake-Word Mode")
+    print("  • Type 'pause listening' / 'resume listening' to turn the wake word off/on")
     print("  • Type 'pause monitoring' / 'resume monitoring' to toggle health monitor")
     print("  • Type or say 'show dashboard' to open the dashboard (or click the orb)")
     print("  • Type 'exit' or 'quit' to exit\n")
@@ -2250,14 +2259,40 @@ def run_ekaash():
         except Exception as e:
             print(f"[Orb] Could not start the orb: {type(e).__name__}")
 
-    # One queue for every input: the terminal and the dashboard now; hotkey and wake word in 6c.
+    # One queue for every input: terminal, dashboard, wake word and the push-to-talk hotkey.
     commands = CommandQueue()
+
+    listener = None
+    if os.environ.get(NO_WAKE_ENV) == "1":
+        print(f"[Wake Word] Off ({NO_WAKE_ENV}=1).")
+    else:
+        listener = wake_listener.WakeWordListener(commands, _load_wake_model, _open_wake_stream,
+                                                  emit=event_bus.emit)
+        listener.start()
+        if listener.ready.wait(60) and listener.available:
+            print(f"[Wake Word] 👂 Always listening for '{listener.keyword}' "
+                  "(type 'pause listening' to pause).")
+        else:
+            print("[Wake Word] ⚠️  Not available on this run; push-to-talk and typing still work.")
+
+    hotkey = GlobalHotkey(lambda: commands.put(make_command("push_to_talk", source="hotkey")))
+    hotkey.start()
+    if hotkey.wait_ready():
+        print(f"[Hotkey] ⌨️  {hotkey.label}: push-to-talk from any app.")
+    else:
+        print(f"[Hotkey] ⚠️  {hotkey.label} is already used by another app; the hotkey is off this run.")
+
     console = ConsoleReader(commands, CONSOLE_PROMPT)
     console.start()
     if ui_launch is not None:
         ui_launch.clear_inbox()   # ignore commands left over from an earlier run
         InboxWatcher(commands, ui_launch.read_inbox).start()
-    _run_command_loop(client, model_name, messages, commands, console)
+    try:
+        _run_command_loop(client, model_name, messages, commands, console, listener=listener)
+    finally:
+        hotkey.stop()
+        if listener is not None:
+            listener.stop()
 
 
 def _next_command(commands):
@@ -2268,41 +2303,67 @@ def _next_command(commands):
             return cmd
 
 
-def _run_command_loop(client, model_name: str, messages: list, commands, console=None):
+_PAUSE_LISTENING_WORDS = ("pause listening", "stop listening", "mute")
+_RESUME_LISTENING_WORDS = ("resume listening", "start listening", "unmute", "w", "wake", "wakeword")
+_TURN_KINDS = ("console_line", "text", "push_to_talk", "wake")   # commands that may use the mic/speaker
+
+
+def _run_command_loop(client, model_name: str, messages: list, commands, console=None, listener=None):
     """Main loop: takes one command at a time from the queue and runs one turn at a time.
 
-    A terminal line ("console_line") is handled exactly as before: exit/quit, pause/resume
-    monitoring, 'w' for wake-word mode, 'v'/Enter for push-to-talk, anything else as a message.
+    A terminal line ("console_line") is handled as before: exit/quit, pause/resume monitoring,
+    'v'/Enter for push-to-talk, anything else as a message; plus 'pause/resume listening'
+    (and the old 'w', which now just turns the always-on wake word back on).
+    While a turn runs, the wake-word *listener* is paused so it frees the mic and never hears
+    Ekaash's own voice; it resumes as soon as Ekaash is idle again.
     """
     global _terminal_confirmation_allowed
     while True:
         try:
             set_state("idle")
+            if listener is not None:
+                listener.resume("busy")
             if console is not None:
                 console.request_line()
             cmd = _next_command(commands)
             # Tier 2 y/n confirmations can only be answered for turns typed in the terminal.
             _terminal_confirmation_allowed = cmd.source == "console"
-            if cmd.kind == "quit":
+            kind = cmd.kind
+            if kind == "console_line":
+                word = cmd.text.strip().lower()
+                if word in _PAUSE_LISTENING_WORDS:
+                    kind = "pause_listening"
+                elif word in _RESUME_LISTENING_WORDS:
+                    kind = "resume_listening"
+            if listener is not None and kind in _TURN_KINDS:
+                listener.pause("busy", wait=True)
+            if kind == "quit":
                 raw_input = "exit"
-            elif cmd.kind == "console_line":
+            elif kind == "console_line":
                 raw_input = cmd.text
-            elif cmd.kind == "text":
+            elif kind == "text":
                 # Typed in the dashboard: always a message (terminal words like "exit" or "w"
                 # typed there are just text, so another process can't drive the terminal menu).
                 print(f"\nYou ({cmd.source.title()}) > {cmd.text}")
                 process_user_query(client, model_name, messages, cmd.text, input_mode="text")
                 print()
                 continue
-            elif cmd.kind == "push_to_talk":
-                print(f"\n[{cmd.source.title()}] Push-to-talk")
-                raw_input = "v"
-            elif cmd.kind in ("show_dashboard", "hide_dashboard"):
-                action = "show" if cmd.kind == "show_dashboard" else "hide"
+            elif kind == "push_to_talk":
+                _handle_push_to_talk_turn(client, model_name, messages, cmd.source)
+                print()
+                continue
+            elif kind == "wake":
+                _handle_wake_turn(client, model_name, messages)
+                continue
+            elif kind in ("pause_listening", "resume_listening"):
+                _listening_command(listener, kind)
+                continue
+            elif kind in ("show_dashboard", "hide_dashboard"):
+                action = "show" if kind == "show_dashboard" else "hide"
                 print(f"[Dashboard] {DASHBOARD_REPLIES.get(_dashboard_action(action), DASHBOARD_UNAVAILABLE_REPLY)}")
                 continue
             else:
-                continue  # pause/resume listening arrive with the wake-word listener (stage 6c)
+                continue
 
             if raw_input.lower() in ("exit", "quit"):
                 print("Goodbye!")
@@ -2328,11 +2389,6 @@ def _run_command_loop(client, model_name: str, messages: list, commands, console
                     speak_text("System monitoring resumed. I'll keep an eye on things.")
                 else:
                     print("[Health Monitor] Already running.")
-                continue
-
-            if raw_input.lower() in ("w", "wake", "wakeword"):
-                # Always-listening Wake Word Mode
-                run_wake_word_mode(client, model_name, messages)
                 continue
 
             user_input = ""

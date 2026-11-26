@@ -108,7 +108,7 @@ class MainLoopDashboardTests(unittest.TestCase):
         for name, p in [("pq", mock.patch.object(main, "process_user_query")),
                         ("speak", mock.patch.object(main, "speak_text")),
                         ("state", mock.patch.object(main, "set_state")),
-                        ("rec", mock.patch.object(main, "record_audio_buffer", return_value="audio")),
+                        ("rec", mock.patch.object(main, "record_audio_until_silence", return_value="audio")),
                         ("stt", mock.patch.object(main, "transcribe_voice", return_value="hello there")),
                         ("timing", mock.patch.object(main, "_print_turn_timing")),
                         ("action", mock.patch.object(main, "_dashboard_action", return_value="closed")),

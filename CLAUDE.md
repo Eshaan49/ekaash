@@ -16,12 +16,17 @@ Ekaash is Eshaan's personalized AI agent, in the spirit of JARVIS/FRIDAY from Ir
 - Never use the global Python. A package installed there once caused "not installed" bugs.
 - Python 3.13.6, Windows 11, 7.8GB RAM (usually 85-95% in use), CPU only, no GPU. Every new model or process must be justified against this.
 - Claude cannot use the microphone. The user tests voice features by hand and pastes the terminal output back.
-- One-time setup (wake word): download openWakeWord's built-in models (needed for the hey_jarvis fallback) into the venv with: .\.venv\Scripts\python.exe -c "import openwakeword.utils; openwakeword.utils.download_models()". Not yet run on this machine as of 2026-11-25.
+- Wake-word model files: openWakeWord's built-in models (incl. hey_jarvis_v0.1.onnx) are already present in the venv (checked 2026-11-26). On a fresh install, download them with: .\.venv\Scripts\python.exe -c "import openwakeword.utils; openwakeword.utils.download_models()".
+- Switches: EKAASH_NO_WAKE=1 starts without the always-on wake word; EKAASH_NO_ORB=1 starts without the orb.
 
 ## Architecture (files)
-- main.py: the whole assistant (CLI loop, Groq LLM calls, tools, SQLite memory, health monitor, STT/TTS, wake-word, conversation session). To be split into modules in the architecture phase.
-- event_bus.py: thread-safe JSON-Lines event log (events.jsonl); event types include agent_state, user_message, assistant_message, tool_started, tool_completed, tool_failed, memory_saved, system_alert.
-- ui_overlay.py: PyQt5 orb that reads status.json (states: idle, listening, thinking, speaking).
+- main.py: the assistant (main loop, Groq LLM calls, tools, SQLite memory, health monitor, STT/TTS, wake/push-to-talk turns, conversation session). To be split into modules in the architecture phase.
+- command_queue.py: one queue for every input (terminal, dashboard inbox, wake word, hotkey, orb); the main loop runs one turn at a time. Inbox commands are strictly validated (allowed kinds/sources, text <= 1000 chars).
+- wake_listener.py: always-on wake word on a background thread; holds the mic only while listening, paused ("busy") during every turn and by "pause listening" ("user").
+- hotkey.py: global Ctrl+Alt+E push-to-talk via the Windows RegisterHotKey API.
+- event_bus.py: thread-safe JSON-Lines event log (events.jsonl); event types include agent_state, user_message, assistant_message, tool_started, tool_completed, tool_failed, memory_saved, system_alert, plus session_info, wake_word, sources, turn_timing for the dashboard.
+- ui/: orb.py (PyQt5 orb, matches ui/design/orb_design.html), dashboard/ (pywebview window matching ui/design/dashboard_design.html: app.py window + bridge, data.py snapshot builder, web/ page with a strict CSP), launch.py (starts/stops UI processes without secrets in their environment, dashboard focus/close, UI->Ekaash inbox in temp/inbox), branding.py + assets/ (Ekaash icon and Windows app identity). ui_overlay.py is now a small launcher for ui/orb.py.
+- Tier 2 tools need a y/n typed in the terminal, so they refuse for turns that came from the dashboard, wake word or hotkey.
 - memory.db: SQLite (conversations, facts, alerts).
 - Stack: Groq (model openai/gpt-oss-120b), faster-whisper "small" int8 CPU for STT, openWakeWord (ONNX) for wake word, ElevenLabs (Jessica voice, eleven_flash_v2_5, 200-char cap) with pyttsx3 as fallback, Tavily for web search, psutil, pygame, PyQt5.
 - Tools: 8 autonomous (open_app, take_screenshot, list_files, search_files, read_file, get_system_info, recall_memory, search_web) and 3 that require y/n confirmation (close_app, move_file, delete_file). Keep this safety tiering. Never add raw shell execution as an autonomous tool.
