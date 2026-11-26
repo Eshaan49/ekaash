@@ -8,6 +8,7 @@ Run with the project venv:
 """
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -122,7 +123,7 @@ class MainLoopDashboardTests(unittest.TestCase):
     def run_commands(self, *commands):
         q = cq.CommandQueue()
         for c in commands + (cq.make_command("console_line", "exit"),):
-            q.put(c)
+            q.put(dataclasses.replace(c, at=0.0))   # queued before the loop starts: not stale
         with contextlib.redirect_stdout(io.StringIO()) as out:
             main._run_command_loop(mock.MagicMock(), "m", [], q, console=None)
         return out.getvalue()

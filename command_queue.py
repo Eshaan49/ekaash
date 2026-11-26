@@ -15,7 +15,8 @@ because some producers (dashboard, orb) are other processes.
 
 import queue
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 
 KINDS = (
     "console_line",      # a line typed in the terminal (keeps today's terminal commands: v, w, exit, ...)
@@ -28,7 +29,7 @@ KINDS = (
     "hide_dashboard",
     "quit",
 )
-SOURCES = ("console", "dashboard", "hotkey", "wake_word", "orb", "system")
+SOURCES = ("console", "dashboard", "hotkey", "wake_word", "orb", "launcher", "system")
 MAX_TEXT = 1000            # from other processes (dashboard)
 MAX_CONSOLE_TEXT = 20000   # typed in the terminal by the user
 QUEUE_SIZE = 100
@@ -39,6 +40,9 @@ class Command:
     kind: str
     text: str = ""
     source: str = "console"
+    # When it was made (time.monotonic): lets the main loop drop key presses that piled up
+    # during a conversation. Not part of equality.
+    at: float = field(default=0.0, compare=False)
 
 
 def make_command(kind: str, text: str = "", source: str = "console") -> Command:
@@ -54,7 +58,7 @@ def make_command(kind: str, text: str = "", source: str = "console") -> Command:
         raise ValueError(f"command text too long ({len(text)} > {limit})")
     if kind in ("text",) and not text.strip():
         raise ValueError("text command is empty")
-    return Command(kind=kind, text=text, source=source)
+    return Command(kind=kind, text=text, source=source, at=time.monotonic())
 
 
 class CommandQueue:
@@ -83,9 +87,9 @@ class CommandQueue:
 
 # What other processes (dashboard, orb) may ask for through the inbox. Never "console_line"
 # (terminal-only words like "exit" or "w") and never a "console" source: those can't be faked.
-INBOX_KINDS = ("text", "push_to_talk", "show_dashboard", "hide_dashboard",
+INBOX_KINDS = ("text", "push_to_talk", "wake", "show_dashboard", "hide_dashboard",
                "pause_listening", "resume_listening", "quit")
-INBOX_SOURCES = ("dashboard", "orb")
+INBOX_SOURCES = ("dashboard", "orb", "launcher")
 
 
 def command_from_inbox(item):
@@ -101,14 +105,22 @@ def command_from_inbox(item):
         return None
 
 
-class InboxWatcher(threading.Thread):
-    """Moves validated commands from the UI inbox (see ui/launch.py) onto the queue."""
+# Control commands that must not wait behind a running conversation (seen live: orb "Quit"
+# and "Pause listening" waited forever behind a session that never ended). They are handed to
+# the *urgent* handler on the watcher's thread the moment they arrive.
+URGENT_KINDS = ("quit", "pause_listening", "resume_listening", "show_dashboard", "hide_dashboard")
 
-    def __init__(self, commands: CommandQueue, read_inbox, interval: float = 0.2):
+
+class InboxWatcher(threading.Thread):
+    """Moves validated commands from the UI inbox (see ui/launch.py) onto the queue;
+    control commands (URGENT_KINDS) go straight to *urgent* instead, if given."""
+
+    def __init__(self, commands: CommandQueue, read_inbox, interval: float = 0.2, urgent=None):
         super().__init__(daemon=True, name="InboxWatcher")
         self._commands = commands
         self._read_inbox = read_inbox
         self._interval = interval
+        self._urgent = urgent
         self._stop = threading.Event()
         self.rejected = 0
 
@@ -122,7 +134,10 @@ class InboxWatcher(threading.Thread):
             if command is None:
                 self.rejected += 1
                 continue
-            if self._commands.put(command):
+            if self._urgent is not None and command.kind in URGENT_KINDS:
+                self._urgent(command)
+                added += 1
+            elif self._commands.put(command):
                 added += 1
         return added
 

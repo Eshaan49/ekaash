@@ -27,6 +27,8 @@ DASHBOARD_APP = ROOT / "ui" / "dashboard" / "app.py"
 DASHBOARD_MODULE = "ui.dashboard.app"
 ORB_MODULE = "ui.orb"
 PID_FILE = ROOT / "temp" / "dashboard.pid"   # temp/ is git-ignored
+EKAASH_PID_FILE = ROOT / "temp" / "ekaash.pid"   # the running Ekaash (main.py), one at a time
+MAIN_SCRIPT = ROOT / "main.py"
 FOCUS_FILE = ROOT / "temp" / "dashboard.focus"   # "bring the open dashboard to the front"
 CLOSE_FILE = ROOT / "temp" / "dashboard.close"   # "close the dashboard"
 INBOX_DIR = ROOT / "temp" / "inbox"              # UI -> Ekaash commands
@@ -88,6 +90,38 @@ def _terminate_tree(pid) -> None:
             p.kill()
         except psutil.Error:
             pass
+
+
+def ekaash_pid():
+    """PID of the running Ekaash (main.py of this project), or None."""
+    try:
+        pid = int(EKAASH_PID_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    try:
+        proc = psutil.Process(pid)
+        if proc.is_running() and any(arg.lower().endswith("main.py") for arg in proc.cmdline()):
+            return pid
+    except psutil.Error:
+        pass
+    return None
+
+
+def write_ekaash_pid(pid=None) -> None:
+    try:
+        EKAASH_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+        EKAASH_PID_FILE.write_text(str(pid or os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_ekaash_pid(pid=None) -> None:
+    """Removes the PID file if it still names this process (or *pid*)."""
+    try:
+        if EKAASH_PID_FILE.read_text(encoding="utf-8").strip() == str(pid or os.getpid()):
+            EKAASH_PID_FILE.unlink()
+    except (OSError, ValueError):
+        pass
 
 
 def dashboard_pid():

@@ -6,6 +6,7 @@ Run with the project venv:
 """
 
 import contextlib
+import dataclasses
 import io
 import os
 import sys
@@ -114,7 +115,8 @@ class MainLoopTests(unittest.TestCase):
     def run_lines(self, *items):
         q = cq.CommandQueue()
         for item in items:
-            q.put(item if isinstance(item, cq.Command) else cq.make_command("console_line", item))
+            c = item if isinstance(item, cq.Command) else cq.make_command("console_line", item)
+            q.put(dataclasses.replace(c, at=0.0))   # queued before the loop starts: not a stale key press
         out = io.StringIO()
         done = threading.Event()
 

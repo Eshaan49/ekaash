@@ -11,7 +11,10 @@ Ekaash is Eshaan's personalized AI agent, in the spirit of JARVIS/FRIDAY from Ir
 - Prefer self-built capabilities over third-party services where realistic; the free tiers and hardware limits below are real constraints
 
 ## How to run (important)
-- Always use the project venv: .\.venv\Scripts\python.exe main.py
+- Everyday use: press Ctrl+Alt+E (or open the "Ekaash" Start-menu/Desktop shortcut). If Ekaash is closed, the orb appears at once and she starts in the background (no terminal, ~9-12 s), then listens; if she is running, the same key summons her. Nothing of Ekaash runs while she is closed: Windows watches the shortcut key.
+- Closing: say "shut down" / "quit Ekaash", right-click the orb -> Quit Ekaash, or she auto-sleeps after 10 min with no activity (EKAASH_IDLE_EXIT_MIN, 0 = never). Ekaash, the orb and the dashboard all exit together. Background output goes to temp/ekaash.log.
+- Shortcuts are created by: .\.venv\Scripts\python.exe tools\install_shortcuts.py (--uninstall removes them). They run ekaash_launcher.py with pythonw.exe.
+- Development (terminal): .\.venv\Scripts\python.exe main.py (only one Ekaash can run at a time; temp/ekaash.pid).
 - Install packages ONLY with: .\.venv\Scripts\python.exe -m pip install <pkg>, and add them to requirements.txt
 - Never use the global Python. A package installed there once caused "not installed" bugs.
 - Python 3.13.6, Windows 11, 7.8GB RAM (usually 85-95% in use), CPU only, no GPU. Every new model or process must be justified against this.
@@ -65,6 +68,8 @@ Ekaash is Eshaan's personalized AI agent, in the spirit of JARVIS/FRIDAY from Ir
 1. Whisper mishears names (e.g. "Jensen Huang" heard as "Jensen Wong"); consider a vocabulary/initial_prompt list.
 2. Context is trimmed to 4 messages to fit the Groq free tier; revisit once the budget is known.
 - Watch: one search turn had LLM 13.2s (others about 1-1.6s); cause unknown (possibly Groq free-tier throttling).
+- Watch: "Price of a MacBook Air M5" was transcribed as "Surprise of a MacBook Air M5" (Whisper small, beam_size=1 chosen for speed in Milestone 1). Measure beam_size 1 vs 3-5 (accuracy vs ~30-50% slower STT) in the human-voice milestone before changing it.
+- Watch: noise filters added 2026-11-26 (adaptive silence, Whisper no_speech score, 15 s/<=3 words, repeated-phrase). Check temp/ekaash.log for "[STT] Ignored likely noise" lines that dropped real speech.
 
 ## v1 scope
 Voice conversation, PC control and automation, research with citations, productivity (notes, reminders, calendar stored locally in SQLite; Google Calendar sync is optional later), and the orb plus dashboard UI. Out of v1: offline LLM, email/messaging integrations, multi-agent features.

@@ -348,12 +348,27 @@ class EkaashOrb(QWidget):
             "QMenu::item:selected { background: rgba(245,165,36,60); }"
         )
         open_action = menu.addAction("Open dashboard")
-        exit_action = menu.addAction("Exit orb")
+        menu.addSeparator()
+        pause_action = menu.addAction("Pause listening")
+        resume_action = menu.addAction("Resume listening")
+        menu.addSeparator()
+        quit_action = menu.addAction("Quit Ekaash")
         action = menu.exec_(event.globalPos())
         if action == open_action:
             launch.open_dashboard()   # the orb's EKAASH_PARENT_PID is passed on to the dashboard
-        elif action == exit_action:
-            QApplication.quit()
+        elif action in (pause_action, resume_action, quit_action):
+            send_menu_command({pause_action: "pause_listening", resume_action: "resume_listening",
+                               quit_action: "quit"}[action])
+
+
+def send_menu_command(kind: str) -> bool:
+    """Orb menu -> Ekaash, through the same validated inbox as the dashboard. Quitting Ekaash
+    also closes the orb and the dashboard (they exit when Ekaash's process ends).
+    A standalone orb (no Ekaash running) just closes itself on "quit"."""
+    if kind == "quit" and parent_pid_from_env() is None and launch.ekaash_pid() is None:
+        QApplication.quit()
+        return True
+    return launch.send_command(kind, "", "orb")
 
 
 def main():
