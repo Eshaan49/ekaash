@@ -1,3 +1,4 @@
+import atexit
 import io
 import os
 import sys
@@ -80,6 +81,15 @@ except ImportError:
 from groq import Groq
 
 import event_bus  # Ekaash UI Event Layer (Phase 1) — emits to events.jsonl
+
+try:
+    from ui import launch as ui_launch  # orb + dashboard processes (optional: Ekaash runs without them)
+except Exception:
+    ui_launch = None
+
+from command_queue import CommandQueue, ConsoleReader, InboxWatcher  # one input queue for all inputs
+
+CONSOLE_PROMPT = "You (Type, 'v' for voice, 'w' for wake-word) > "
 
 # ==============================================================================
 # Tool Schemas (Groq / OpenAI Format)
@@ -276,6 +286,11 @@ TOOLS = [
 ]
 
 TIER_2_TOOLS = {"close_app", "move_file", "delete_file"}
+
+# True while the current turn came from the terminal, where a Tier 2 y/n confirmation can be
+# typed. Turns started from the dashboard (and later the hotkey / background mode) set it to
+# False, and Tier 2 tools then refuse instead of waiting for a confirmation nobody can give.
+_terminal_confirmation_allowed = True
 
 # ==============================================================================
 # Persistent Memory Engine (SQLite)
@@ -793,6 +808,13 @@ def _print_turn_timing(t_rec_stop: float, stt_s: float, timing: dict):
         speech_str = "n/a"
         total_str = "n/a"
     print(f"[Timing] STT {stt_s:.1f}s | LLM {llm_s:.1f}s | Speech-start {speech_str} | Total {total_str}")
+    # [Event Layer] For the dashboard's "LAST REPLY" figure.
+    if reply_ready is not None and audio_start is not None:
+        event_bus.emit("turn_timing", {
+            "stt_s": round(stt_s, 2), "llm_s": round(llm_s, 2),
+            "speech_start_s": round(audio_start - reply_ready, 2),
+            "total_s": round(audio_start - t_rec_stop, 2),
+        })
 
 PREMADE_VOICES = {
     # Popular Female Voices
@@ -1397,6 +1419,11 @@ def search_web(query: str) -> str:
                 if len(content) > 300:
                     content = content[:300].rsplit(" ", 1)[0] + "..."
                 results.append(f"\n{i}. {title}\n   URL: {url}\n   {content}")
+            # [Event Layer] Titles + URLs for the dashboard's "Sources" panel (never spoken).
+            event_bus.emit("sources", {"items": [
+                {"title": str(item.get("title") or "")[:200], "url": str(item.get("url") or "")[:500]}
+                for item in search_results[:5]
+            ]})
 
         if not results:
             return f"No results found for '{query}'."
@@ -1583,12 +1610,85 @@ def _fallback_reply(messages: list, timing, text: str, stage: str, *,
         speak_text(text)
 
 
+# "show dashboard", "open the dashboard", "Ekaash, show me my dashboard please", ...
+_SHOW_DASHBOARD_RE = re.compile(
+    r"^(?:(?:hey|ok|okay)\s+)?(?:ekaash\s+)?(?:please\s+|can you\s+|could you\s+)?"
+    r"(?:show|open|bring up|pull up)(?:\s+me)?\s+(?:the\s+|my\s+)?dashboard(?:\s+please)?$"
+)
+
+# "hide dashboard", "close the dashboard", "Ekaash, hide my dashboard please", ...
+_HIDE_DASHBOARD_RE = re.compile(
+    r"^(?:(?:hey|ok|okay)\s+)?(?:ekaash\s+)?(?:please\s+|can you\s+|could you\s+)?"
+    r"(?:hide|close)(?:\s+the|\s+my)?\s+dashboard(?:\s+please)?$"
+)
+
+DASHBOARD_REPLIES = {
+    "opened": "Opening the dashboard.",
+    "already_open": "Here's the dashboard.",      # it is brought to the front
+    "closed": "Closing the dashboard.",
+    "not_open": "The dashboard isn't open.",
+}
+DASHBOARD_UNAVAILABLE_REPLY = "Sorry, the dashboard isn't available right now."
+
+
+def _normalize_command_text(text: str) -> str:
+    normalized = re.sub(r"[^\w\s]", " ", (text or "").lower())
+    return " ".join(normalized.split())
+
+
+def _is_show_dashboard_command(text: str) -> bool:
+    """True for a short 'show/open the dashboard' request (typed or transcribed)."""
+    return bool(_SHOW_DASHBOARD_RE.match(_normalize_command_text(text)))
+
+
+def _is_hide_dashboard_command(text: str) -> bool:
+    """True for a short 'hide/close the dashboard' request (typed or transcribed)."""
+    return bool(_HIDE_DASHBOARD_RE.match(_normalize_command_text(text)))
+
+
+def _dashboard_action(action: str) -> str:
+    """Opens ('show') or closes ('hide') the dashboard; returns a DASHBOARD_REPLIES key."""
+    if ui_launch is None:
+        return "missing"
+    try:
+        if action == "show":
+            return ui_launch.open_dashboard(parent_pid=os.getpid())
+        return ui_launch.close_dashboard()
+    except Exception as e:
+        print(f"[Dashboard] Could not {action} the dashboard: {type(e).__name__}")
+        return "error"
+
+
+def _open_dashboard_turn(user_input: str, input_mode: str, timing, action: str = "show") -> None:
+    """Handles 'show/hide dashboard' locally: no LLM call, nothing added to the model's context
+    or to memory.db. It is shown in the dashboard transcript through the usual events."""
+    if timing is not None:
+        timing["llm"] = 0.0
+        _pop_audio_start()
+    set_state("thinking")
+    event_bus.emit("user_message", {"content": user_input, "input_mode": input_mode})
+    reply = DASHBOARD_REPLIES.get(_dashboard_action(action), DASHBOARD_UNAVAILABLE_REPLY)
+    print(f"\nEkaash: {reply}")
+    event_bus.emit("assistant_message", {"content": reply, "is_follow_up": False})
+    if timing is not None:
+        timing["reply_ready"] = time.perf_counter()
+        speak_text(reply)
+        timing["audio_start"] = _pop_audio_start()
+    else:
+        speak_text(reply)
+
+
 def process_user_query(client, model_name: str, messages: list, user_input: str, input_mode: str = "text",
                        timing: dict | None = None):
     """Runs one turn (see _process_user_query_impl), marked as an active conversation so
-    proactive health alerts are held until it ends. Always unmarked, even on errors."""
+    proactive health alerts are held until it ends. Always unmarked, even on errors.
+    'Show/hide dashboard' is handled locally, without calling the LLM."""
     _conversation_enter()
     try:
+        if _is_show_dashboard_command(user_input):
+            return _open_dashboard_turn(user_input, input_mode, timing, action="show")
+        if _is_hide_dashboard_command(user_input):
+            return _open_dashboard_turn(user_input, input_mode, timing, action="hide")
         return _process_user_query_impl(client, model_name, messages, user_input,
                                         input_mode=input_mode, timing=timing)
     finally:
@@ -1736,7 +1836,20 @@ def _process_user_query_impl(client, model_name: str, messages: list, user_input
                 })
 
                 # Security Interceptor for Tier 2 Tools
-                if function_name in TIER_2_TOOLS:
+                if function_name in TIER_2_TOOLS and not _terminal_confirmation_allowed:
+                    # The request came from the dashboard (or later the hotkey/background mode):
+                    # nobody is at the terminal to answer y/n, so the action is refused, not run.
+                    result = (f"Action not run: '{function_name}' needs a y/n confirmation typed in the "
+                              "terminal, and this request did not come from the terminal.")
+                    print("[Tool Execution] Tier 2 action refused: no terminal confirmation available.")
+                    event_bus.emit("tool_failed", {
+                        "tool_name":   function_name,
+                        "args":        tool_args,
+                        "tool_call_id": tool_call.id,
+                        "reason":      "needs_terminal",
+                        "detail":      result,
+                    })
+                elif function_name in TIER_2_TOOLS:
                     action_desc = get_confirmation_desc(function_name, tool_args)
                     confirm = input(f"[CONFIRMATION REQUIRED] Ekaash wants to {action_desc}. Confirm? (y/n) > ").strip().lower()
                     if confirm not in ("y", "yes"):
@@ -1956,7 +2069,8 @@ def run_wake_word_mode(client, model_name: str, messages: list):
         return
 
     custom_model_env = os.environ.get("OPENWAKEWORD_MODEL_PATH") or os.environ.get("WAKEWORD_MODEL_PATH")
-    
+    _wake_armed = False  # set once listening starts; reported as "off" again on the way out
+
     # Candidate paths for custom Ekaash ONNX models
     candidate_paths = [
         custom_model_env,
@@ -1994,6 +2108,9 @@ def run_wake_word_mode(client, model_name: str, messages: list):
         print("==================================================\n")
 
         with sd.InputStream(samplerate=sample_rate, channels=1, dtype='int16', blocksize=chunk_size) as stream:
+            # [Event Layer] Dashboard status strip: WAKE WORD · ARMED (cleared in finally below)
+            event_bus.emit("wake_word", {"armed": True, "keyword": kw_name})
+            _wake_armed = True
             while True:
                 audio_frame, _ = stream.read(chunk_size)
                 audio_data = audio_frame.flatten()
@@ -2045,6 +2162,9 @@ def run_wake_word_mode(client, model_name: str, messages: list):
         print("\n[Wake-Word Mode] Returned to main menu.\n")
     except Exception as e:
         print(f"\n[Wake-Word Error]: {e}\n")
+    finally:
+        if _wake_armed:
+            event_bus.emit("wake_word", {"armed": False})
 
 
 # ==============================================================================
@@ -2056,6 +2176,12 @@ def run_ekaash():
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleTitleW("Ekaash")   # terminal title instead of the python path
+        except Exception:
+            pass
 
     api_key = os.environ.get("GROQ_API_KEY")
     if not api_key:
@@ -2078,7 +2204,11 @@ def run_ekaash():
     print("  • Type 'v' or press Enter on empty line for Push-to-Talk")
     print("  • Type 'w' for Always-Listening Wake-Word Mode")
     print("  • Type 'pause monitoring' / 'resume monitoring' to toggle health monitor")
+    print("  • Type or say 'show dashboard' to open the dashboard (or click the orb)")
     print("  • Type 'exit' or 'quit' to exit\n")
+
+    # [Event Layer] Marks the start of a session for the dashboard (model names only, no secrets).
+    event_bus.emit("session_info", {"stt": "whisper small", "llm": model_name, "app": "Ekaash v0.5"})
 
     init_memory_db()
     system_prompt = build_system_prompt()
@@ -2110,10 +2240,69 @@ def run_ekaash():
     _health_monitor.start()
     print(f"[Health Monitor] 🩺 Proactive system monitoring active (every {MONITOR_INTERVAL_SECONDS}s).")
 
+    # Start the orb (its own process; it exits by itself if Ekaash goes away).
+    if ui_launch is not None:
+        try:
+            orb_proc = ui_launch.start_orb(parent_pid=os.getpid())
+            if orb_proc is not None:
+                atexit.register(ui_launch.stop_orb, orb_proc)
+                print("[Orb] ✨ Orb started; it appears when Ekaash is active (EKAASH_NO_ORB=1 to disable).")
+        except Exception as e:
+            print(f"[Orb] Could not start the orb: {type(e).__name__}")
+
+    # One queue for every input: the terminal and the dashboard now; hotkey and wake word in 6c.
+    commands = CommandQueue()
+    console = ConsoleReader(commands, CONSOLE_PROMPT)
+    console.start()
+    if ui_launch is not None:
+        ui_launch.clear_inbox()   # ignore commands left over from an earlier run
+        InboxWatcher(commands, ui_launch.read_inbox).start()
+    _run_command_loop(client, model_name, messages, commands, console)
+
+
+def _next_command(commands):
+    """Waits for the next command in short slices, so Ctrl+C still reaches the main thread."""
+    while True:
+        cmd = commands.get(timeout=0.2)
+        if cmd is not None:
+            return cmd
+
+
+def _run_command_loop(client, model_name: str, messages: list, commands, console=None):
+    """Main loop: takes one command at a time from the queue and runs one turn at a time.
+
+    A terminal line ("console_line") is handled exactly as before: exit/quit, pause/resume
+    monitoring, 'w' for wake-word mode, 'v'/Enter for push-to-talk, anything else as a message.
+    """
+    global _terminal_confirmation_allowed
     while True:
         try:
             set_state("idle")
-            raw_input = input("You (Type, 'v' for voice, 'w' for wake-word) > ").strip()
+            if console is not None:
+                console.request_line()
+            cmd = _next_command(commands)
+            # Tier 2 y/n confirmations can only be answered for turns typed in the terminal.
+            _terminal_confirmation_allowed = cmd.source == "console"
+            if cmd.kind == "quit":
+                raw_input = "exit"
+            elif cmd.kind == "console_line":
+                raw_input = cmd.text
+            elif cmd.kind == "text":
+                # Typed in the dashboard: always a message (terminal words like "exit" or "w"
+                # typed there are just text, so another process can't drive the terminal menu).
+                print(f"\nYou ({cmd.source.title()}) > {cmd.text}")
+                process_user_query(client, model_name, messages, cmd.text, input_mode="text")
+                print()
+                continue
+            elif cmd.kind == "push_to_talk":
+                print(f"\n[{cmd.source.title()}] Push-to-talk")
+                raw_input = "v"
+            elif cmd.kind in ("show_dashboard", "hide_dashboard"):
+                action = "show" if cmd.kind == "show_dashboard" else "hide"
+                print(f"[Dashboard] {DASHBOARD_REPLIES.get(_dashboard_action(action), DASHBOARD_UNAVAILABLE_REPLY)}")
+                continue
+            else:
+                continue  # pause/resume listening arrive with the wake-word listener (stage 6c)
 
             if raw_input.lower() in ("exit", "quit"):
                 print("Goodbye!")

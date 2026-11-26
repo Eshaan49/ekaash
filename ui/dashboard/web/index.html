@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ekaash</title>
+<link rel="stylesheet" href="styles.css">
+<script src="app.js" defer></script>
+</head>
+<body data-state="idle">
+<div class="hud">
+  <div class="grid-bg" aria-hidden="true"></div>
+  <div class="scan" aria-hidden="true"></div>
+
+  <!-- top bar -->
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo" width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">
+        <circle cx="20" cy="20" r="17" fill="none" class="amber-stroke" stroke-width="2" stroke-dasharray="6 4"/>
+        <circle cx="20" cy="20" r="9" fill="none" class="amber-stroke" stroke-width="2"/>
+        <circle cx="20" cy="20" r="3.5" class="amber-fill"/>
+      </svg>
+      <div class="wordmark">EKAASH</div>
+      <div class="mono tag">PERSONAL AGENT · v1</div>
+    </div>
+    <div class="topright">
+      <div class="mono date" id="date">--- · -- --- ----</div>
+      <div class="clock"><span id="clock-hm">--:--</span><span class="clock-s" id="clock-s">:--</span></div>
+      <div class="mono online" id="online" data-online="false"><span class="dot" aria-hidden="true"></span><span id="online-text">OFFLINE</span></div>
+    </div>
+  </header>
+
+  <!-- main grid -->
+  <main class="main">
+
+    <!-- LEFT -->
+    <section class="col">
+      <div class="panel">
+        <div class="h">SYSTEM<i></i></div>
+        <div class="gauges">
+          <div class="gauge" id="g-cpu" data-level="none">
+            <svg viewBox="0 0 92 92" role="img" aria-label="CPU unknown"><circle cx="46" cy="46" r="34" class="track"/><circle cx="46" cy="46" r="34" class="arc" id="g-cpu-arc" stroke-dasharray="0 214" transform="rotate(-90 46 46)"/><text x="46" y="52" text-anchor="middle" class="val" id="g-cpu-val">--</text></svg>
+            <div class="glabel">CPU</div>
+          </div>
+          <div class="gauge" id="g-ram" data-level="none">
+            <svg viewBox="0 0 92 92" role="img" aria-label="RAM unknown"><circle cx="46" cy="46" r="34" class="track"/><circle cx="46" cy="46" r="34" class="arc" id="g-ram-arc" stroke-dasharray="0 214" transform="rotate(-90 46 46)"/><text x="46" y="52" text-anchor="middle" class="val" id="g-ram-val">--</text></svg>
+            <div class="glabel">RAM</div>
+          </div>
+          <div class="gauge" id="g-disk" data-level="none">
+            <svg viewBox="0 0 92 92" role="img" aria-label="Disk unknown"><circle cx="46" cy="46" r="34" class="track"/><circle cx="46" cy="46" r="34" class="arc" id="g-disk-arc" stroke-dasharray="0 214" transform="rotate(-90 46 46)"/><text x="46" y="52" text-anchor="middle" class="val" id="g-disk-val">--</text></svg>
+            <div class="glabel">DISK</div>
+          </div>
+          <div class="gauge" id="g-battery" data-level="none">
+            <svg viewBox="0 0 92 92" role="img" aria-label="Battery unknown"><circle cx="46" cy="46" r="34" class="track"/><circle cx="46" cy="46" r="34" class="arc" id="g-battery-arc" stroke-dasharray="0 214" transform="rotate(-90 46 46)"/><text x="46" y="52" text-anchor="middle" class="val" id="g-battery-val">--</text></svg>
+            <div class="glabel" id="g-battery-label">BATTERY</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel grow">
+        <div class="h">REMINDERS<i></i></div>
+        <div class="list" id="reminders"><div class="empty">No reminders yet · coming in Milestone 6</div></div>
+        <div class="h h-gap">NOTES<i></i></div>
+        <div class="list notes" id="notes"><div class="empty">No notes yet</div></div>
+      </div>
+    </section>
+
+    <!-- CENTER -->
+    <section class="col">
+      <div class="panel grow center">
+        <div class="reactor" aria-hidden="true">
+          <svg class="ring r1" viewBox="0 0 340 340"><circle cx="170" cy="170" r="164" fill="none" stroke="rgba(245,165,36,.55)" stroke-width="10" stroke-dasharray="1.5 7.2"/></svg>
+          <svg class="ring r2" viewBox="0 0 340 340"><circle cx="170" cy="170" r="140" fill="none" class="amber-stroke" stroke-width="2" stroke-dasharray="190 60 40 60" stroke-linecap="round"/></svg>
+          <svg class="ring r3" viewBox="0 0 340 340"><circle cx="170" cy="170" r="116" fill="none" stroke="#ffd27a" stroke-width="3" stroke-dasharray="70 170" stroke-linecap="round"/><circle cx="170" cy="170" r="116" fill="none" stroke="rgba(245,165,36,.25)" stroke-width="1"/></svg>
+          <svg class="ring r4" viewBox="0 0 340 340"><circle cx="170" cy="170" r="94" fill="none" stroke="rgba(245,165,36,.6)" stroke-width="6" stroke-dasharray="3 9"/></svg>
+          <div class="core"></div>
+        </div>
+
+        <div class="state-row">
+          <div class="line l"></div>
+          <div class="state-label" id="state-label" role="status" aria-live="polite">STANDING BY</div>
+          <div class="line r"></div>
+        </div>
+
+        <div class="waveform" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span><span></span>
+          <span></span><span></span><span></span><span></span><span></span><span></span>
+        </div>
+
+        <div class="transcript" id="transcript" aria-live="polite">
+          <div class="empty center-empty">Say “Hey Ekaash”, or type v in the terminal to talk.</div>
+        </div>
+
+        <form class="input-row" id="cmd-form" autocomplete="off">
+          <label for="cmd" class="sr-only">Message Ekaash</label>
+          <input id="cmd" type="text" maxlength="1000" disabled placeholder="Type a command, or say “Hey Ekaash”" title="Ekaash isn't running">
+          <button class="mic" id="mic" type="button" disabled aria-label="Speak to Ekaash (push-to-talk)" title="Ekaash isn't running">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+          </button>
+        </form>
+        <div class="mono cmd-status" id="cmd-status" role="status" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- RIGHT -->
+    <section class="col">
+      <div class="panel">
+        <div class="h">SOURCES · LAST ANSWER<i></i></div>
+        <div class="list sources" id="sources"><div class="empty">No sources yet</div></div>
+      </div>
+      <div class="panel">
+        <div class="h">ACTIVE TASK<i></i></div>
+        <div class="task-title" id="task-title">No active task</div>
+        <div class="bar"><div class="bar-fill" id="task-bar"></div></div>
+        <div class="mono task-step" id="task-step">STANDING BY</div>
+      </div>
+      <div class="panel grow">
+        <div class="h">ACTIVITY LOG<i></i></div>
+        <div class="list activity" id="activity"><div class="empty">No activity yet</div></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- status strip -->
+  <footer class="mono strip">
+    <span>WAKE WORD · <b id="strip-wake">--</b></span>
+    <span>MIC · <b id="strip-mic">--</b></span>
+    <span>STT · <b id="strip-stt">--</b></span>
+    <span>LLM · <b id="strip-llm">--</b></span>
+    <span>LAST REPLY · <b id="strip-last">--</b></span>
+    <span>MEMORY · <b id="strip-mem">--</b></span>
+  </footer>
+</div>
+</body>
+</html>

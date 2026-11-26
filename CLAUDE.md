@@ -33,7 +33,7 @@ Ekaash is Eshaan's personalized AI agent, in the spirit of JARVIS/FRIDAY from Ir
 1. One milestone at a time, each on its own branch (milestone-N-name). Never work directly on master.
 2. Plan first: show a short plan listing the exact functions you will change, and wait for approval before editing.
 3. Stay in scope. Do not refactor, rename or "improve" anything outside the current milestone's list.
-4. Never commit or push unless the user explicitly asks. Leave changes uncommitted for review.
+4. Never commit unless the user explicitly asks; leave changes uncommitted for review. When the user approves a commit, also push that branch to GitHub (origin = github.com/Eshaan49/ekaash, private until the release milestone). Never force-push, never push .env or other secrets (scan before pushing), and never merge without the user's OK.
 5. After edits: run .\.venv\Scripts\python.exe -m py_compile on changed files, then git diff --stat.
 6. Explain the reasoning behind non-obvious decisions in plain language. The user is learning and wants one step at a time with a clear checkpoint between steps, not many complex steps at once.
 7. Be honest about limits, unknowns and trade-offs. Do not claim something works unless it was actually run or measured.

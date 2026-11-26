@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Ekaash Orb States</title>
+</head>
+<body>
+<link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@600;700&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+body{margin:0}
+@keyframes pulse{0%,100%{transform:scale(1)}50%{transform:scale(1.09)}}
+@keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
+@keyframes spinr{from{transform:rotate(360deg)}to{transform:rotate(0)}}
+@keyframes wave{0%,100%{transform:scaleY(.3)}50%{transform:scaleY(1)}}
+.abs{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+.lbl{font-family:'Rajdhani',sans-serif;font-weight:700;letter-spacing:.35em;font-size:14px}
+.cap{font-family:'JetBrains Mono',monospace;font-size:11px;color:#c9b38d;text-align:center;line-height:1.6}
+.col{display:flex;flex-direction:column;align-items:center;gap:16px;width:190px}
+.orb{position:relative;width:120px;height:120px}
+</style>
+<div style="--a:#f5a524;width:880px;height:340px;box-sizing:border-box;background:radial-gradient(ellipse at 50% 40%,#1e1208,#070504);color:#f3e6cf;padding:34px 30px;display:flex;justify-content:space-between;align-items:flex-start">
+
+<!-- idle -->
+<div class="col">
+<div class="orb">
+<div class="abs"><svg width="120" height="120" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="54" fill="none" stroke="rgba(245,165,36,.25)" stroke-width="2" stroke-dasharray="2 6"/></svg></div>
+<div class="abs"><div style="width:52px;height:52px;border-radius:50%;background:radial-gradient(circle at 40% 35%,#8a5f26,#2a1a08);box-shadow:0 0 16px rgba(245,165,36,.2)"></div></div>
+</div>
+<div class="lbl" style="color:#9a7d4c">IDLE</div>
+<div class="cap">Dim and small.<br>Hidden until the wake word.</div>
+</div>
+
+<!-- listening -->
+<div class="col">
+<div class="orb">
+<div class="abs" style="animation:spin 20s linear infinite"><svg width="120" height="120" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="56" fill="none" stroke="rgba(245,165,36,.6)" stroke-width="5" stroke-dasharray="1 5"/></svg></div>
+<div class="abs" style="animation:spinr 12s linear infinite"><svg width="120" height="120" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="46" fill="none" style="stroke:var(--a)" stroke-width="1.5" stroke-dasharray="60 20 20 20"/></svg></div>
+<div class="abs"><div style="width:62px;height:62px;border-radius:50%;background:radial-gradient(circle at 42% 36%,#fff6e0,#ffd27a 25%,var(--a) 58%,#7a3f06);box-shadow:0 0 40px 8px rgba(245,165,36,.5);animation:pulse 1.8s ease-in-out infinite"></div></div>
+</div>
+<div class="lbl" style="color:var(--a)">LISTENING</div>
+<div class="cap">Pops up on “Hey Ekaash”.<br>Glows and breathes.</div>
+</div>
+
+<!-- thinking -->
+<div class="col">
+<div class="orb">
+<div class="abs" style="animation:spin 1.3s linear infinite"><svg width="120" height="120" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="52" fill="none" style="stroke:var(--a)" stroke-width="4" stroke-dasharray="60 270" stroke-linecap="round"/></svg></div>
+<div class="abs" style="animation:spinr 3s linear infinite"><svg width="120" height="120" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="40" fill="none" stroke="#ffd27a" stroke-width="2" stroke-dasharray="30 90" stroke-linecap="round"/></svg></div>
+<div class="abs"><div style="width:48px;height:48px;border-radius:50%;background:radial-gradient(circle at 40% 35%,#ffd9a0,#c9761a 55%,#5a2d05);box-shadow:0 0 24px rgba(245,165,36,.35)"></div></div>
+</div>
+<div class="lbl" style="color:var(--a)">THINKING</div>
+<div class="cap">Rings spin fast<br>while she works.</div>
+</div>
+
+<!-- speaking -->
+<div class="col">
+<div class="orb">
+<div class="abs" style="animation:spin 20s linear infinite"><svg width="120" height="120" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="56" fill="none" stroke="rgba(245,165,36,.6)" stroke-width="5" stroke-dasharray="1 5"/></svg></div>
+<div class="abs"><div style="width:72px;height:72px;border-radius:50%;background:radial-gradient(circle at 42% 36%,#fff6e0,#ffd27a 25%,var(--a) 58%,#7a3f06);box-shadow:0 0 44px 10px rgba(245,165,36,.55);display:flex;align-items:center;justify-content:center;gap:4px">
+<div style="width:4px;height:34px;background:#2a1604;animation:wave .9s ease-in-out infinite"></div>
+<div style="width:4px;height:34px;background:#2a1604;animation:wave .9s ease-in-out .15s infinite"></div>
+<div style="width:4px;height:34px;background:#2a1604;animation:wave .9s ease-in-out .3s infinite"></div>
+<div style="width:4px;height:34px;background:#2a1604;animation:wave .9s ease-in-out .45s infinite"></div>
+<div style="width:4px;height:34px;background:#2a1604;animation:wave .9s ease-in-out .6s infinite"></div>
+</div></div>
+</div>
+<div class="lbl" style="color:var(--a)">SPEAKING</div>
+<div class="cap">Bars move with her voice.<br>Click to open dashboard.</div>
+</div>
+
+</div>
+</body>
+</html>
